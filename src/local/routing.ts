@@ -7,7 +7,7 @@ import { hasMultiTurnHistory } from './cli-tool-choice.js';
 import { PoolExhaustedError, RequestError, SourceError, poolExhausted, answeredBy, canReplay, estimatedInputTokens, estimatedRequestBytes, isLocalLimitReason, localLimitDetail, markProviderDeadlineFailure, needsFunctionTools, replayTimeout, toolRouteBlockReason, NO_TOOL_SOURCE } from './source-contract.js';
 import type { Completion, ErrorCode, LocalLimitReason, ModelRequest, RouteSkip, SlowUpstreamPolicy, Source } from './source-contract.js';
 import { withRoutingAttemptProgress, withStreamTextGate } from './attempt-context.js';
-import { PROVIDER_TIMING } from './provider-liveness.js';
+import { PROVIDER_TIMING, abortable } from './provider-liveness.js';
 import { textOnlyImageHistory } from './image-input.js';
 import { TRANSIENT_RETRY_WINDOW_SECONDS } from './quota-timing.js';
 import { classifySourceError, formatResetCountdown } from './provider-error.js';
@@ -19,6 +19,7 @@ import { describeRouteAdmission, dispatchGate } from '../model-gate.js';
 import { SourceAvailability } from './source-availability.js';
 import { currentDiagnosticContext, observeRequestPhase, withDiagnosticContext } from './diagnostic-types.js';
 import type { DiagnosticEvent } from './diagnostic-types.js';
+import type { AdaptiveCapacity } from './adaptive-capacity.js';
 import type { UsableOutputShadow } from './usable-output-shadow.js';
 import { badToolReply, MAX_BENCH_SECONDS, RETIRE_AFTER_FAILURES, quotaHintSeconds, activeRoutingWorkload, routingWorkload, toolHold, generalHold, recoveryDeadline, sizeRefusal, outputTruncation, localRequestRefusal, currentRoutingWorkload, slowUpstreamFailure, unhintedRateLimit, upstreamRetryHint, withRoutingWorkload } from './routing-history.js';
 
@@ -74,7 +75,7 @@ const metadataOnlyDenial = (code: ErrorCode | undefined, cause: string | undefin
   code !== 'logged_out' && code !== 'not_installed' && cause !== undefined && cause !== 'unconfigured' && cause !== 'auth_invalid';
 
 interface SkipCounts { limited: number; unconfigured: number; errored: number; local: number; localReason?: LocalLimitReason }
-export interface RoutingOptions { fixedChain?: boolean; fleetPrior?: (id: string) => Prior | undefined; usableOutputShadow?: UsableOutputShadow; attemptAcceptanceMs?: number; recoveryAttemptAcceptanceMs?: number; failedAttemptBudgetMs?: number; toolPreCommitStallMs?: number; firstToolPreCommitStallMs?: number; recoveryToolPreCommitStallMs?: number; coldProbeBudgetMs?: number; sessionIdleTtlMs?: number; scheduleRecovery?: (id: string, at: number) => void; registry: () => Registry; localOptIns?: ReadonlySet<string>; unrouted?: ReadonlySet<string>; random?: () => number; now?: () => number; pending?: ReadonlySet<string>; disabled?: ReadonlySet<string>; observation?: SourceStatus; availability?: SourceAvailability; attempt?: (source: Source, request: ModelRequest, signal: AbortSignal) => Promise<Completion>; observe?: (source: string, reason: NonNullable<DiagnosticEvent['reason']>, skipped?: boolean) => void; observeEligible?: (source: string, at: number) => void; dropped?: (source: string) => void }
+export interface RoutingOptions { fixedChain?: boolean; fleetPrior?: (id: string) => Prior | undefined; usableOutputShadow?: UsableOutputShadow; adaptiveCapacity?: AdaptiveCapacity; attemptAcceptanceMs?: number; recoveryAttemptAcceptanceMs?: number; failedAttemptBudgetMs?: number; toolPreCommitStallMs?: number; firstToolPreCommitStallMs?: number; recoveryToolPreCommitStallMs?: number; coldProbeBudgetMs?: number; sessionIdleTtlMs?: number; scheduleRecovery?: (id: string, at: number) => void; registry: () => Registry; localOptIns?: ReadonlySet<string>; unrouted?: ReadonlySet<string>; random?: () => number; now?: () => number; pending?: ReadonlySet<string>; disabled?: ReadonlySet<string>; observation?: SourceStatus; availability?: SourceAvailability; attempt?: (source: Source, request: ModelRequest, signal: AbortSignal) => Promise<Completion>; observe?: (source: string, reason: NonNullable<DiagnosticEvent['reason']>, skipped?: boolean) => void; observeEligible?: (source: string, at: number) => void; dropped?: (source: string) => void }
 interface Task {
   source?: string; lastTruncatedSource?: string; original: string; switched: boolean; busy: boolean;
   lastUsedAt: number;
@@ -332,6 +333,7 @@ export class StickyRouter {
     const now = this.now();
     const general = generalHold(this.observation.routingBackoff(id));
     if ((general?.code === 'refused' || general?.code === 'quota') && general.until <= now) return true;
+    if (this.observation.capacityQuotaTrialDue(id)) return true;
     // A refused routed request leaves a refusal record rather than a hold; its deadline gates recovery the same way.
     const refusal = this.sources.find(source => source.id === id)?.refusalDeadline?.();
     return refusal !== undefined && refusal <= now;
@@ -354,7 +356,8 @@ export class StickyRouter {
   healthy(id: string) { this.barFailures.delete(id); this.authFailures.delete(id); }
   nextRecoveryAt(id: string) {
     const hold = this.observation.routingBackoff(id);
-    return hold && recoveryDeadline(hold);
+    const scopedQuota = this.observation.capacityQuotaRetryAt(id);
+    return hold ? recoveryDeadline(hold, scopedQuota) : scopedQuota;
   }
   private scheduleRecovery(id: string) {
     const next = this.nextRecoveryAt(id);
@@ -377,6 +380,8 @@ export class StickyRouter {
     const general = generalHold(hold);
     const tool = workload?.endsWith('-text') ? undefined : toolHold(hold);
     const until = Math.max(general?.until ?? 0, tool?.until ?? 0);
+    const scopedQuota = this.observation.capacityQuotaRetryAt(id);
+    if (scopedQuota !== undefined && scopedQuota >= until) return { until: scopedQuota, code: 'quota' as const };
     if (general?.code === 'quota' && general.until >= until) return { until: general.until, code: 'quota' as const };
     if (general && general.until >= (tool?.until ?? 0)) return { until: general.until, code: general.code };
     if (tool) return { until: tool.until, code: 'upstream' as const };
@@ -500,6 +505,7 @@ export class StickyRouter {
         }
       });
     if (blocked) return blocked;
+    if (explicit && source.respectQuotaCooldown && this.observation.capacityQuotaRetryAt(id) !== undefined) return 'cooldown';
     if (!explicit && (this.gateMissUntil(id) || !this.gateEligible(adapter, registry))) return 'request_refused';
   }
   isCandidate(id: string) { return this.options.registry().candidates?.some(candidate => candidate.id === id) === true; }
@@ -836,7 +842,7 @@ export class StickyRouter {
   private async route(request: ModelRequest, signal: AbortSignal, fallback: ((reason: SourceError, signal: AbortSignal) => Promise<Completion>) | undefined, skipped: Map<string, RouteSkip>): Promise<Completion> {
     signal = AbortSignal.any([signal, this.shutdown.signal]);
     signal.throwIfAborted();
-    await this.observation.refreshRoutingHistory();
+    await abortable(() => this.observation.refreshRoutingHistory(), signal);
     signal.throwIfAborted();
     const explicit = this.sources.some(source => source.id === request.model);
     return this.withTask(request, explicit, (task, cwd) => this.routeTask(request, signal, fallback, skipped, explicit, task, cwd));
@@ -999,7 +1005,7 @@ export class StickyRouter {
             if (hold && hold.until > this.now()) {
               if (Number.isFinite(hold.until)) { retryTimes.push(hold.until); transient = true; }
               if (hold.code !== 'quota') counts.errored++;
-              else if (!countLocal(source)) counts.limited++;
+              else if (observation.sharedQuotaRetryAt(source.id) !== undefined || !countLocal(source)) counts.limited++;
             } else countLocal(source);
             skip(source.id, blocked);
             continue;
@@ -1156,15 +1162,23 @@ export class StickyRouter {
             ? ready.filter(candidate => candidate.source.id !== task.lastTruncatedSource)
             : ready;
           const pool = alternatives.length ? alternatives : ready;
+          const adaptive = !explicit && pool.length > 1 ? this.options.adaptiveCapacity : undefined;
+          const drawAt = adaptive ? this.now() : 0;
+          const penaltyFor = (route: Candidate) => {
+            const { source } = route;
+            const metadata = route.metadataDenied ? METADATA_DENIED_PENALTY : 1;
+            const capacity = adaptive?.weight(source.id, observation.cachedSharedQuotaKey(source.id), drawAt, observation.sharedScopedUsage(source.id)) ?? 1;
+            const penalty = metadata * capacity;
+            return penalty === 1 ? {} : { metadataPenalty: penalty };
+          };
           selected = drawPosterior(pool, route => ({
-            ...(route.metadataDenied ? { metadataPenalty: METADATA_DENIED_PENALTY } : {}),
+            ...penaltyFor(route),
             local: observation.localEvidence(route.source.id, workload),
             prior: this.options.fleetPrior?.(route.source.id)
           }), toolsRequired, random);
           if (shadow && context?.sink) {
             try {
-              const alternate = shadow.draw(pool, route => ({ source: route.source.id,
-                ...(route.metadataDenied ? { metadataPenalty: METADATA_DENIED_PENALTY } : {}) }), toolsRequired);
+              const alternate = shadow.draw(pool, route => ({ source: route.source.id, ...penaltyFor(route) }), toolsRequired);
               if (alternate && alternate !== selected) context.sink.record({ version: 1, id: randomUUID(), at: Date.now(),
                 requestId: context.requestId, kind: context.kind, type: 'route.shadow', source: selected.source.id,
                 shadowSource: alternate.source.id });

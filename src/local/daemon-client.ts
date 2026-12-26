@@ -1,5 +1,5 @@
 import { MAX_DATE_MS } from '../validation-constants.js';
-import { diagnosticErrors, providerFailureCauses, type ProviderFailureCause } from './diagnostic-types.js';
+import { diagnosticErrors, isDiagnosticInteger, providerFailureCauses, type ProviderFailureCause } from './diagnostic-types.js';
 import { join } from 'node:path';
 import { stripVTControlCharacters } from 'node:util';
 import { configRoot } from '../brand.js';
@@ -10,10 +10,11 @@ import { readPrivateJson } from './private-file.js';
 import { observedQuota, providerQuotaPolicy, scheduledQuotaRefill, sellerQuota } from './quota-policy.js';
 import { MAX_QUOTA_DELAY_SECONDS } from './quota-timing.js';
 import { isQuotaPolicy } from '../quota-policy-schema.js';
-import { classifyPoolState, POOL_STATES, SOURCE_STATES, type PoolSnapshot, type PoolState, type PoolStateInfo, type SourceSnapshot } from './source-status.js';
+import { classifyPoolState, POOL_STATES, SOURCE_STATES, type PoolSnapshot, type PoolState, type PoolStateInfo, type SourceCapacityUsage, type SourceSnapshot } from './source-status.js';
 import { OBSERVATION_PATH } from './observe.js';
 import type { Observation } from './observe.js';
 import { parseMaintenanceEntry } from './maintenance.js';
+import { asRecord } from './plain-object.js';
 
 
 export function registryDisplayNames(registry: Registry): Record<string, string> {
@@ -124,6 +125,29 @@ function nonNegativeFinite(value: unknown): value is number {
   return typeof value === 'number' && Number.isFinite(value) && value >= 0;
 }
 
+const capacityCounters = ['attempts', 'passed', 'failed', 'cancelled', 'rateLimited', 'inputTokens', 'outputTokens',
+  'knownInput', 'unknownInput', 'knownOutput', 'unknownOutput'] as const;
+// A 60-second view may include a partial bucket at each end.
+const maxCapacitySpanMs = 120_000;
+
+function parseCapacityUsage(value: unknown): SourceCapacityUsage | undefined {
+  const raw = asRecord(value);
+  if (!raw) return;
+  const { from, until, complete } = raw;
+  if (!isDiagnosticInteger(from) || !isDiagnosticInteger(until) || until > MAX_DATE_MS || from > until
+    || until - from > maxCapacitySpanMs || typeof complete !== 'boolean') return;
+  const counters = {} as Record<typeof capacityCounters[number], number>;
+  for (const key of capacityCounters) {
+    const count = raw[key];
+    if (!isDiagnosticInteger(count)) return;
+    counters[key] = count;
+  }
+  const { attempts, passed, failed, cancelled, rateLimited, inputTokens, outputTokens, knownInput, unknownInput, knownOutput, unknownOutput } = counters;
+  if (attempts !== passed + failed + cancelled || rateLimited > failed || attempts !== knownInput + unknownInput
+    || attempts !== knownOutput + unknownOutput || (knownInput === 0 && inputTokens !== 0) || (knownOutput === 0 && outputTokens !== 0)) return;
+  return { from, until, complete, ...counters };
+}
+
 export function parseStatus(value: unknown): PoolSnapshot {
   if (!value || typeof value !== 'object') throw new Error('Invalid local status');
   const item = value as Record<string, unknown>;
@@ -150,6 +174,8 @@ export function parseStatus(value: unknown): PoolSnapshot {
       && window.resetAt - window.startedAt <= MAX_QUOTA_DELAY_SECONDS * 1000) result.quotaWindow = { startedAt: window.startedAt, resetAt: window.resetAt };
     const observed = observedQuota(source.quotaObserved);
     if (observed) result.quotaObserved = observed;
+    const capacityUsage = parseCapacityUsage(source.capacityUsage);
+    if (capacityUsage) result.capacityUsage = capacityUsage;
     if (source.maintenance !== undefined) {
       const maintenance = parseMaintenanceEntry(source.maintenance, { strict: true });
       if (!maintenance) throw new Error('Invalid local maintenance status');

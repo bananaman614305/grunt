@@ -3,18 +3,18 @@ import { admittedModels, bundledRuntimeRegistry, adapterModels, type Registry } 
 import { dispatchGate } from '../model-gate.js';
 import type { LocalLimitReason, Completion, ErrorCode, ModelRequest, QuotaWindow, Source } from './source-contract.js';
 import { guardToolCalls } from './tool-validation.js';
-import { isLocalLimitReason, localLimitDetail, CatalogSizeRefusal, SourceError, completionResponseBytes, estimatedInputTokens, answeredModel, needsFunctionTools, toolCapable, endingOf, isProviderDeadlineFailure, preservePiLengthStop, validCachedInputTokens, validReasoningTokens } from './source-contract.js';
+import { isLocalLimitReason, localLimitDetail, CatalogSizeRefusal, SharedQuotaDispatchError, SourceError, completionResponseBytes, estimatedInputTokens, answeredModel, needsFunctionTools, toolCapable, endingOf, isProviderDeadlineFailure, preservePiLengthStop, validCachedInputTokens, validReasoningTokens } from './source-contract.js';
 import { acceptRoutingCompletion, routingAttemptHooks, withAttemptStream } from './attempt-context.js';
 import type { ObservedQuota, providerQuotaPolicy, SellerQuota } from './quota-policy.js';
 import type { MaintenanceEntry } from './maintenance.js';
 import { randomUUID } from 'node:crypto';
 import { diagnosticErrors, diagnosticPoolStates, currentDiagnosticContext, isDiagnosticModel, recordAttemptFailure, sanitizeSafeDiagnosticMetadata, withDiagnosticContext } from './diagnostic-types.js';
 import type { DiagnosticContext, DiagnosticEvent, DiagnosticSink } from './diagnostic-types.js';
-import { freshInputLimitAt, inputRefusal, quotaHintSeconds, currentRoutingWorkload, inputSizeRefusal, localRequestRefusal, outputTruncation, nextRoutingPerformance, afterRoutingSuccess, toolHold, recoveryDeadline, mergeRoutingBackoff, nextRoutingBackoff } from './routing-history.js';
-import type { InputLimit, InputLimitChange, RoutingHistory, RoutingPerformance, RoutingWorkload, RoutingProfile, RoutingBackoff } from './routing-history.js';
+import { CAPACITY_BUCKET_MS, isCapacityScopeKey, freshInputLimitAt, inputRefusal, quotaHintSeconds, currentRoutingWorkload, inputSizeRefusal, localRequestRefusal, outputTruncation, nextRoutingPerformance, afterRoutingSuccess, toolHold, recoveryDeadline, mergeRoutingBackoff, nextRoutingBackoff } from './routing-history.js';
+import type { CapacityScopeKey, CapacitySnapshot, CapacityUsage, InputLimit, InputLimitChange, RoutingHistory, RoutingPerformance, RoutingWorkload, RoutingProfile, RoutingBackoff } from './routing-history.js';
 import { AccountParkingError, classifySourceError, formatResetCountdown, withAvailabilityFailureCapture } from './provider-error.js';
 import type { ProviderFailureCause } from './diagnostic-types.js';
-import { TRANSIENT_RETRY_WINDOW_SECONDS } from './quota-timing.js';
+import { MAX_QUOTA_DELAY_SECONDS, TRANSIENT_RETRY_WINDOW_SECONDS } from './quota-timing.js';
 import { isOwnerActionReason, SIGNUP_CAPTCHA_REQUIRED, type OwnerActionReason } from './setup-failure.js';
 
 // Negative admission evidence may delay discovery, never authorize dispatch.
@@ -22,6 +22,11 @@ import { isOwnerActionReason, SIGNUP_CAPTCHA_REQUIRED, type OwnerActionReason } 
 export const AVAILABILITY_NEGATIVE_MS = 30000;
 // A positive admission check is reused for routing this long.
 export const AVAILABILITY_POSITIVE_MS = 30000;
+const CAPACITY_USAGE_WINDOW_MS = CAPACITY_BUCKET_MS;
+const CAPACITY_STATUS_CACHE_MS = 1000;
+const CAPACITY_SCOPE_READ_MS = 100;
+const CAPACITY_SCOPE_RETRY_MS = 1000;
+export type SourceCapacityUsage = CapacityUsage & { from: number; until: number; complete: boolean };
 
 export const SOURCE_STATES = ['unknown', 'available', 'ready', 'answering', 'connecting', 'verifying', 'approval', 'limited', 'error', 'disabled', 'unavailable'] as const;
 export type SourceState = typeof SOURCE_STATES[number];
@@ -67,6 +72,7 @@ export interface SourceSnapshot {
   inputCeiling?: { tokens?: number; source: 'catalog-advertised' | 'learned' | 'unknown'; unit?: 'estimated-tokens' };
   quotaWindow?: QuotaWindow;
   quotaObserved?: ObservedQuota;
+  capacityUsage?: SourceCapacityUsage;
   quotaPolicy?: NonNullable<ReturnType<typeof providerQuotaPolicy>>;
   scheduledQuotaRefillAt?: number;
   sellerQuota?: SellerQuota;
@@ -143,6 +149,17 @@ function matchingLimit(limit: InputLimit | undefined, model: string, now: number
   return limit?.model === model && freshInputLimitAt(limit.at, now) ? limit : undefined;
 }
 
+function withoutLegacyQuota(value: RoutingBackoff): RoutingBackoff | undefined {
+  if (value.code !== 'quota') return value;
+  const tool = toolHold(value);
+  if (value.quotaUntil !== undefined && value.until > value.quotaUntil) {
+    const { quotaUntil: _quotaUntil, ...hold } = value;
+    const code = value.signature.startsWith('refused:') ? 'refused' : 'upstream';
+    return { ...hold, code, signature: value.signature.startsWith('quota:') ? `${code}:::` : value.signature };
+  }
+  return tool && { ...tool, code: 'upstream', signature: 'upstream:200:response_tools:', tool };
+}
+
 // This observer records only events the runtime already performs. Reading a
 // snapshot never calls a provider, reads credentials, or stores request content.
 export class SourceStatus {
@@ -152,10 +169,19 @@ export class SourceStatus {
   private pendingLimits = new Map<string, InputLimitChange>();
   private limitWrites = Promise.resolve();
   private history: RoutingHistory | undefined;
+  private capacityKeys = new Map<string, CapacityScopeKey>();
+  private capacityQuota = new Map<string, { key: CapacityScopeKey; retryAt: number }>();
+  private localCapacityQuota = new Map<string, { hold: RoutingBackoff; sequence: number }>();
+  private capacityAttemptKeys = new WeakMap<SourceError, CapacityScopeKey>();
+  private capacitySnapshot: CapacitySnapshot | undefined;
+  private capacityRead: Promise<void> | undefined;
+  private scopeReads = new WeakMap<Source, { result: Promise<{ key?: CapacityScopeKey } | undefined>; retryAt: number }>();
+  private capacityReadAt = -Infinity;
   private notifyRestoredHold?: (id: string, at: number) => void;
   onRestoredBackoff(notify: (id: string, at: number) => void) {
     this.notifyRestoredHold = notify;
     for (const [id, hold] of this.backoffs) notify(id, recoveryDeadline(hold));
+    for (const [id, hold] of this.capacityQuota) if (hold.retryAt > this.now()) notify(id, hold.retryAt);
   }
   private backoffs = new Map<string, RoutingBackoff>();
   // Observation order. A reply whose request started after a hold was recorded clears that hold even within the
@@ -201,6 +227,7 @@ export class SourceStatus {
   }
   constructor(ids: readonly string[], private now: () => number = Date.now, private routes?: {
     open: (id: string) => boolean; dropped: (id: string) => void; limitModel?: (id: string) => string;
+    capacitySources?: () => readonly Source[];
   }) {
     for (const id of ids) this.observations.set(id, { state: 'unknown', active: 0, revision: 0 });
   }
@@ -382,7 +409,137 @@ export class SourceStatus {
   quotaRetryAt(id: string): number {
     const entry = this.entry(id), backoff = this.backoffs.get(id);
     return Math.max(entry.failure === 'quota' ? entry.retryAt ?? 0 : 0,
-      backoff?.code === 'quota' ? backoff.quotaUntil ?? backoff.until : 0);
+      backoff?.code === 'quota' ? backoff.quotaUntil ?? backoff.until : 0, this.capacityQuotaRetryAt(id) ?? 0);
+  }
+  participatesInSharedQuota(id: string) {
+    return this.routes?.capacitySources?.().some(source => source.id === id && source.sharedQuotaKey !== undefined) ?? false;
+  }
+  sharedQuotaRetryAt(id: string) {
+    const hold = this.capacityQuota.get(id);
+    return hold && hold.retryAt > this.now() && hold.key === this.capacityKeys.get(id) ? hold.retryAt : undefined;
+  }
+  cachedSharedQuotaKey(id: string) { return this.capacityKeys.get(id); }
+  private setCapacityKey(id: string, key: CapacityScopeKey | undefined) {
+    if (key === this.capacityKeys.get(id)) return;
+    if (key === undefined) this.capacityKeys.delete(id);
+    else this.capacityKeys.set(id, key);
+    this.localCapacityQuota.delete(id);
+    this.capacityQuota.delete(id);
+    const entry = this.entry(id);
+    if (entry.failure === 'quota' && !entry.localLimit) {
+      delete entry.retryAt; delete entry.failure; delete entry.failureCause; delete entry.httpStatus;
+      delete entry.availabilityQuota; delete entry.available; delete entry.availabilityCheckedAt;
+      entry.state = 'unknown'; entry.revision++;
+    }
+  }
+  async checkCapacityScope(id: string, expected: CapacityScopeKey | undefined, key: CapacityScopeKey, signal: AbortSignal) {
+    if (!isCapacityScopeKey(key)) return;
+    let restoredAt: number | undefined;
+    try {
+      restoredAt = (await this.history?.capacityQuota(id, key, this.now()))?.resetAt;
+    } catch { /* Continue with local evidence if storage is unavailable. */ }
+    signal.throwIfAborted();
+    const local = this.capacityQuota.get(id);
+    const retryAt = Math.max(restoredAt ?? 0, local?.key === key ? local.retryAt : 0);
+    if (this.capacityKeys.get(id) === expected) this.setCapacityKey(id, key);
+    const now = this.now();
+    if (retryAt > now) {
+      this.applyCapacityHold(id, key, retryAt);
+      throw new SharedQuotaDispatchError(id, retryAt, now);
+    }
+  }
+  capacityQuotaRetryAt(id: string) {
+    const at = Math.max(this.sharedQuotaRetryAt(id) ?? 0, this.localCapacityQuota.get(id)?.hold.until ?? 0);
+    return at > this.now() ? at : undefined;
+  }
+  capacityQuotaTrialDue(id: string) {
+    const local = this.localCapacityQuota.get(id), shared = this.capacityQuota.get(id);
+    return (local !== undefined || shared !== undefined) && this.capacityQuotaRetryAt(id) === undefined;
+  }
+  sharedScopedUsage(id: string) {
+    const snapshot = this.capacitySnapshot, key = this.capacityKeys.get(id);
+    return snapshot?.complete && key ? snapshot.scopedUsage.get(id)?.get(key) : undefined;
+  }
+  private recentCapacityUsage(id: string): SourceCapacityUsage | undefined {
+    const snapshot = this.capacitySnapshot;
+    if (!snapshot) return;
+    const { from, until, complete, providers } = snapshot;
+    const usage = providers.get(id);
+    if (usage && until >= this.now() - CAPACITY_USAGE_WINDOW_MS) return { ...usage, from, until, complete };
+  }
+  private applyCapacityHold(id: string, key: CapacityScopeKey, retryAt: number) {
+    if (key !== this.capacityKeys.get(id) || retryAt <= this.now() || retryAt <= (this.sharedQuotaRetryAt(id) ?? 0)) return;
+    this.capacityQuota.set(id, { key, retryAt });
+    this.notifyRestoredHold?.(id, this.nextCapacityRecoveryAt(id) ?? retryAt);
+  }
+  nextCapacityRecoveryAt(id: string) {
+    const retryAt = this.capacityQuotaRetryAt(id);
+    const backoff = this.backoffs.get(id);
+    return retryAt !== undefined && backoff ? Math.max(retryAt, recoveryDeadline(backoff)) : retryAt;
+  }
+  async recordSharedQuota(id: string, error: unknown) {
+    if (!(error instanceof SourceError) || error.code !== 'quota' || error.diagnostics?.httpStatus !== 429
+      || !error.sharedQuota || !this.participatesInSharedQuota(id)) return;
+    const { key, retryAt } = error.sharedQuota;
+    const observedAt = this.now();
+    if (!isCapacityScopeKey(key) || !Number.isSafeInteger(retryAt) || retryAt <= observedAt
+      || retryAt - observedAt > MAX_QUOTA_DELAY_SECONDS * 1000) return;
+    this.applyCapacityHold(id, key, retryAt);
+    try { await this.history?.recordCapacityQuota(id, key, { observedAt, resetAt: retryAt }, observedAt); }
+    catch { /* A verified local deadline still applies while storage is unavailable. */ }
+  }
+  get tracksCapacityUsage() { return this.history !== undefined; }
+  recordCapacityAttemptKey(error: unknown, key: CapacityScopeKey) {
+    if (error instanceof SourceError) this.capacityAttemptKeys.set(error, key);
+  }
+  private isCurrentCapacityFailure(id: string, error: unknown) {
+    if (!(error instanceof SourceError) || error.code !== 'quota') return true;
+    if (error instanceof SharedQuotaDispatchError) return false;
+    const key = error.sharedQuota?.key ?? this.capacityAttemptKeys.get(error);
+    return key === undefined || key === this.capacityKeys.get(id);
+  }
+  recordCapacityUsage(id: string, sample: Parameters<RoutingHistory['recordCapacityUsage']>[1]) {
+    void this.history?.recordCapacityUsage(id, sample, this.now()).catch(() => {});
+  }
+  refreshCapacity(allowCached = false): Promise<void> {
+    if (allowCached && this.now() - this.capacityReadAt < CAPACITY_STATUS_CACHE_MS) return Promise.resolve();
+    return this.capacityRead ??= this.readCapacity().finally(() => { this.capacityRead = undefined; });
+  }
+  private readCapacityKey(source: Source, read: NonNullable<Source['sharedQuotaKey']>) {
+    const active = this.scopeReads.get(source);
+    if (active && performance.now() < active.retryAt) return active.result;
+    let resolve!: (value: { key?: CapacityScopeKey } | undefined) => void;
+    const result = new Promise<{ key?: CapacityScopeKey } | undefined>(settle => { resolve = settle; });
+    const slot = { result, retryAt: Infinity };
+    this.scopeReads.set(source, slot);
+    const timeout = setTimeout(() => { slot.retryAt = performance.now() + CAPACITY_SCOPE_RETRY_MS; resolve(undefined); }, CAPACITY_SCOPE_READ_MS);
+    void Promise.resolve().then(() => read.call(source)).then(key => resolve(isCapacityScopeKey(key) ? { key } : {}), () => resolve({}))
+      .finally(() => {
+        clearTimeout(timeout);
+        if (this.scopeReads.get(source) === slot) this.scopeReads.delete(source);
+      });
+    return result;
+  }
+  private async readCapacity() {
+    const sources = this.routes?.capacitySources?.() ?? [];
+    await Promise.all(sources.map(async source => {
+      const expected = this.capacityKeys.get(source.id), read = source.sharedQuotaKey;
+      const result = read ? await this.readCapacityKey(source, read) : {};
+      // Timing out preserves authoritative local evidence. Late results do not replace it.
+      if (result && this.capacityKeys.get(source.id) === expected) this.setCapacityKey(source.id, result.key);
+    }));
+    if (this.history) {
+      try {
+        const scopes = [...this.capacityKeys].map(([source, scopeKey]) => ({ source, scopeKey }));
+        const snapshot = await this.history.capacitySnapshot(scopes, CAPACITY_USAGE_WINDOW_MS, this.now());
+        this.capacitySnapshot = snapshot;
+        for (const { source, scopeKey } of scopes) {
+          const hold = snapshot.quota.get(source)?.get(scopeKey);
+          if (hold) this.applyCapacityHold(source, scopeKey, hold.resetAt);
+        }
+      } catch { /* Keep current observations when the local database is unavailable. */ }
+    }
+    this.capacityReadAt = this.now();
   }
   routingAvailability(id: string, positiveAgeMs: number, negativeAgeMs: number): boolean | undefined {
     const entry = this.entry(id), now = this.now();
@@ -460,6 +617,7 @@ export class SourceStatus {
   // Restored observations are advisory and cannot establish readiness.
   async setRoutingHistory(history: RoutingHistory) { this.history = history; await this.refreshRoutingHistory(); }
   async refreshRoutingHistory() {
+    await this.refreshCapacity();
     const history = this.history;
     if (!history) return;
     try {
@@ -477,7 +635,8 @@ export class SourceStatus {
       for (const [id, value] of this.backoffs) this.setBackoff(id, this.unrecovered(id, value));
       for (const row of state.backoff) {
         if (!this.observations.has(row.source)) continue;
-        const incoming = this.unrecovered(row.source, row.value);
+        const value = this.participatesInSharedQuota(row.source) ? withoutLegacyQuota(row.value) : row.value;
+        const incoming = value && this.unrecovered(row.source, value);
         if (!incoming) continue;
         const old = this.backoffs.get(row.source);
         const merged = mergeRoutingBackoff(old, incoming);
@@ -519,10 +678,27 @@ export class SourceStatus {
   clearRoutingBackoff(id: string, tools = true) {
     const value = this.backoffs.get(id), at = this.now();
     if (value) this.setBackoff(id, afterRoutingSuccess(value, at, tools ? at : -1, true));
+    this.clearRecoveredCapacity(id, at);
     void this.history?.clear(id, at, tools).catch(() => {});
+  }
+  private clearRecoveredCapacity(id: string, startedAt: number, sequence?: number) {
+    const local = this.localCapacityQuota.get(id), shared = this.capacityQuota.get(id);
+    if (local && (startedAt > local.hold.at || startedAt === local.hold.at && (sequence === undefined || sequence > local.sequence))) {
+      this.localCapacityQuota.delete(id);
+    }
+    if (shared && startedAt >= shared.retryAt) this.capacityQuota.delete(id);
   }
   async failureBackoff(id: string, error: SourceError, seconds: number, adaptive: boolean, admittedAt = this.now()) {
     const at = this.now();
+    if (error.code === 'quota' && this.participatesInSharedQuota(id)) {
+      const value = nextRoutingBackoff(this.localCapacityQuota.get(id)?.hold, error, seconds, adaptive, at, admittedAt);
+      if (!error.sharedQuota && this.isCurrentCapacityFailure(id, error)) {
+        this.localCapacityQuota.set(id, { hold: value, sequence: ++this.sequence });
+        const retryAt = this.nextCapacityRecoveryAt(id);
+        if (retryAt !== undefined) this.notifyRestoredHold?.(id, retryAt);
+      }
+      return value;
+    }
     const recovered = error.code !== 'quota' && (this.routingRecoveryAt(id) ?? 0) > at;
     const candidate = recovered
       ? { code: error.code, signature: '', streak: 1, at, until: at }
@@ -553,6 +729,7 @@ export class SourceStatus {
     const backoff = this.backoffs.get(id);
     // Recovery is ordered by when the successful request started, not when its reply arrived.
     const successAt = Math.min(startedAt ?? at, at);
+    if (success) this.clearRecoveredCapacity(id, successAt, startedSequence);
     entry.performance = nextRoutingPerformance(entry.performance, success, at, speed, successAt);
     entry.profiles ??= {};
     entry.profiles[profile] = nextRoutingPerformance(entry.profiles[profile], success, at, speed, successAt);
@@ -588,6 +765,8 @@ export class SourceStatus {
     onRecovered?: () => void
   ): boolean {
     const entry = this.entry(id);
+    if (!result && problem) void this.recordSharedQuota(id, problem);
+    if (!this.isCurrentCapacityFailure(id, problem)) return false;
     // A reply or explicit recovery observed after this probe started is
     // newer evidence. The caller still receives the actual probe result.
     if (entry.revision !== snapshot.revision) return false;
@@ -645,6 +824,8 @@ export class SourceStatus {
       || error instanceof Error && error.name === 'AbortError') return { quota: false, applied: false };
     const entry = this.entry(id);
     if (error instanceof SourceError && error.code === 'quota') {
+      void this.recordSharedQuota(id, error);
+      if (!this.isCurrentCapacityFailure(id, error)) return { quota: true, applied: false };
       // Preserve a live completion throttle, but accept new evidence after it expires.
       let applied = false;
       if (entry.revision === snapshot.revision && (entry.failure !== 'quota' || entry.availabilityQuota || (entry.retryAt ?? 0) <= this.now())) {
@@ -744,10 +925,11 @@ export class SourceStatus {
       } catch (error) {
         const value = error && typeof error === 'object' ? error as { diagnostics?: object; retryAfter?: unknown } : {};
         const code = failureCode(error);
+        const quotaSkipped = error instanceof SharedQuotaDispatchError;
         const classified = error instanceof SourceError && ['logged_out', 'quota', 'refused'].includes(error.code);
         const cancelled = (signal.aborted && !classified) || code === 'cancelled';
         const metadata = cancelled ? {} : isProviderDeadlineFailure(error) ? { failureReason: 'deadline' as const } : sanitizeSafeDiagnosticMetadata(value.diagnostics);
-        if (!cancelled && error instanceof SourceError && error.replay !== undefined) {
+        if (!cancelled && !quotaSkipped && error instanceof SourceError && error.replay !== undefined) {
           recordAttemptFailure(source.id, metadata, error.replay === 'safe');
         }
         this.diagnostics!.record({ ...metadata, ...base, id: randomUUID(), at: this.now(), type: 'attempt.finish', codingToolTurn,
@@ -755,7 +937,7 @@ export class SourceStatus {
           ...(acceptedMs === undefined ? {} : { acceptedMs }),
           ...(firstProgressAt === undefined ? {} : { firstOutputMs: Math.max(0, firstProgressAt - started) }),
           ...(toolChoiceEvidence.allConstrained && request.expectedFunctionCall ? { dispatchedToolCallPassed: false } : {}),
-          outcome: cancelled ? 'cancelled' : 'failed', errorCode: cancelled ? 'cancelled' : code,
+          outcome: cancelled ? 'cancelled' : quotaSkipped ? 'skipped' : 'failed', errorCode: cancelled ? 'cancelled' : code,
           ...(lastProgressAt === undefined ? {} : { lastProgressAt }),
           durationMs: Math.max(0, performance.now() - startedMono), ...(!cancelled && typeof value.retryAfter === 'number' ? { retryAfterSeconds: value.retryAfter } : {}) });
         throw error;
@@ -809,6 +991,7 @@ export class SourceStatus {
     } catch (error) {
       // A failed or rejected reply ends this attempt's acceptance before the health writes below.
       routingHooks?.failed?.(error);
+      if (error instanceof SharedQuotaDispatchError) throw error;
       const code = failureCode(error);
       // Only an explicit context or size refusal describes this input, so record it independently of health.
       if (!signal.aborted && error instanceof SourceError && !(error instanceof CatalogSizeRefusal) && inputSizeRefusal(error)) {
@@ -826,7 +1009,7 @@ export class SourceStatus {
         const toolFault = error instanceof SourceError && error.diagnostics?.failureReason === 'response_tools';
         entry.lastFailureAt = this.now();
         const shown = code === 'quota' && error instanceof SourceError ? quotaHintSeconds(error) : typeof retry === 'number' ? retry : undefined;
-        this.failed(source.id, code, shown, classifySourceError(error), status, wasOpenBefore);
+        if (this.isCurrentCapacityFailure(source.id, error)) this.failed(source.id, code, shown, classifySourceError(error), status, wasOpenBefore);
         const local = code === 'quota' ? localLimitOf(error) : undefined;
         if (local) this.markLocal(entry, local, error);
         if (guard) guard.acceptedRevision = entry.revision;
@@ -889,6 +1072,8 @@ export class SourceStatus {
         delete row.httpStatus;
       }
       if (entry.availabilityCheckedAt !== undefined) row.checkedAgoSeconds = Math.max(0, Math.floor((now - entry.availabilityCheckedAt) / 1000));
+      const usage = this.recentCapacityUsage(id);
+      if (usage) row.capacityUsage = usage;
       row.routable = row.state === 'available' || row.state === 'ready' || row.state === 'answering';
       row.probeFresh = row.routable && this.routingAvailability(id, AVAILABILITY_POSITIVE_MS, AVAILABILITY_NEGATIVE_MS) === true;
       const local = (row.state === 'limited' || row.state === 'unavailable') && entry.localLimit ? localLimitDetail(entry.localLimit) : undefined;

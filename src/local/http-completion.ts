@@ -10,14 +10,16 @@ import { diagnosticFetch, extractErrorName, extractNetworkCode, observeAttemptDi
 import type { SafeDiagnosticMetadata } from './diagnostic-types.js';
 import { abortable, createActivityTimeout, readBoundedJson, ResponseTooLarge, type ActivityTimeout } from './http-transport.js';
 import { readOpenAiStream } from './openai-stream.js';
+import { sharedQuotaRetryAt } from './provider-capacity-scope.js';
 import { classifyCompletionQuotaNotice, classifyHttpFailure, completionQuotaError, hasAccountBanSignal, hasAccountNoCreditSignal, hasProviderConsentRequirement, PromptPolicyRefusal } from './provider-error.js';
 import { httpRetryDelay, quotaBodyDelay, readHttpErrorBody, upstreamBusyDelay } from './quota-timing.js';
+import type { CapacityScopeKey } from './routing-history.js';
 import { hasPromptPolicySignal } from './wire-inspection.js';
 import { asRecord } from './plain-object.js';
 import { validToolCalls } from './tool-calls.js';
 import {
-  claimsToolCallFinish, clampMaxTokens, completionEnding, effectiveReasoningEffort, endingOf, extractCachedInputTokens, extractReasoningText,
-  lengthLimited, rateLimit, SourceError, stripReasoningHistory, truncatedCompletion, upstreamReasoningParams, upstreamToolSelection, withEnding
+  checkCapacityDispatch, claimsToolCallFinish, clampMaxTokens, completionEnding, effectiveReasoningEffort, endingOf, extractCachedInputTokens, extractReasoningText,
+  lengthLimited, noteCapacityDispatch, rateLimit, SourceError, stripReasoningHistory, truncatedCompletion, upstreamReasoningParams, upstreamToolSelection, withEnding
 } from './source-contract.js';
 import type { Completion, ModelRequest, ModelTokenLimits, Tool, ToolCall, UpstreamReasoningCapabilities } from './source-contract.js';
 
@@ -159,6 +161,7 @@ export interface OpenAiHttpCompletion {
   fetcher: typeof fetch;
   grant?: HttpCredential | undefined;
   credentialVersion?: string | false | undefined;
+  sharedQuotaKey?: CapacityScopeKey | undefined;
   headers: Record<string, string>;
   body: string;
   stream: boolean;
@@ -190,6 +193,7 @@ export interface OpenAiHttpCompletion {
 export interface OpenAiHttpFailureOptions {
   grant?: HttpCredential | undefined;
   endpoint?: 'account' | 'models' | 'chat.completions' | undefined;
+  sharedQuotaKey?: CapacityScopeKey | undefined;
   now?: number | undefined;
   body?: Record<string, unknown> | undefined;
   parseQuotaDelay?: OpenAiHttpCompletion['parseQuotaDelay'] | undefined;
@@ -214,6 +218,7 @@ export async function openAiHttpFailure(
   const now = options.now ?? Date.now();
   let retry = httpRetryDelay(response.headers, response.status, now);
   let accountBanned = false, accountNoCredit = false, consentRequired = false;
+  let quotaBody: Record<string, unknown> = {};
   const cancelUnconsumedBody = () => {
     if (!response.bodyUsed) void response.body?.cancel().catch(() => {});
   };
@@ -228,6 +233,7 @@ export async function openAiHttpFailure(
     cancelUnconsumedBody();
   } else if (shouldReadBody) {
     const { body, rawText } = options.body === undefined ? await readHttpErrorBody(response) : { body: options.body };
+    if (response.status === 429) quotaBody = body;
     if (endpoint === 'chat.completions' && (hasPromptPolicySignal(body) || (options.plainTextPolicyRefusal && response.status !== 429 && rawText !== undefined && hasPromptPolicySignal(rawText)))) {
       return new PromptPolicyRefusal(`${source} refused the prompt`, { httpStatus: response.status, ...requestLabels, failureReason: 'refusal' });
     }
@@ -269,6 +275,10 @@ export async function openAiHttpFailure(
     endpointLabel: endpoint
   });
   if (options.bareRateLimit && response.status === 429 && retry === undefined) rateLimit(failure);
+  if (response.status === 429 && endpoint === 'chat.completions' && options.sharedQuotaKey) {
+    const retryAt = sharedQuotaRetryAt(response.headers, quotaBody, now);
+    if (retryAt !== undefined) failure.sharedQuota = { key: options.sharedQuotaKey, retryAt };
+  }
   return options.grant ? attachCredentialFingerprint(failure, options.grant) : failure;
 }
 
@@ -364,7 +374,7 @@ export function decodeOpenAiChoice(
 
 // Some providers verify balances or rotate models between dispatch and decoding.
 export function dispatchOpenAiCompletion(spec: Pick<OpenAiHttpCompletion,
-  'source' | 'url' | 'fetcher' | 'grant' | 'credentialVersion' | 'headers' | 'body' | 'stream' | 'dispatch' | 'beforeDispatch'
+  'source' | 'url' | 'fetcher' | 'grant' | 'credentialVersion' | 'sharedQuotaKey' | 'headers' | 'body' | 'stream' | 'dispatch' | 'beforeDispatch'
 >, signal: AbortSignal) {
   signal.throwIfAborted();
   if (spec.dispatch) observeAttemptDispatch(spec.dispatch);
@@ -372,6 +382,7 @@ export function dispatchOpenAiCompletion(spec: Pick<OpenAiHttpCompletion,
   const version = spec.credentialVersion === false ? undefined
     : spec.credentialVersion ?? (spec.grant ? credentialFingerprint(spec.grant) : undefined);
   if (version) recordVerifiedCredential(spec.source, version);
+  if (spec.sharedQuotaKey) noteCapacityDispatch(spec.sharedQuotaKey);
   return diagnosticFetch(spec.fetcher, spec.source, 'chat.completions', spec.stream)(spec.url, {
     method: 'POST', redirect: 'error', signal, headers: spec.headers, body: spec.body
   });
@@ -403,6 +414,12 @@ export async function executeOpenAiHttpCompletion(spec: OpenAiHttpCompletion, ca
   try {
     let response: Response;
     try {
+      // The credential can change after routing checks the current quota hold.
+      if (spec.sharedQuotaKey) {
+        signal.throwIfAborted();
+        const check = checkCapacityDispatch(spec.sharedQuotaKey);
+        if (check) await abortable(check, signal);
+      }
       response = await abortable(dispatchOpenAiCompletion(spec, signal), signal);
     } catch (error) {
       stopped();
@@ -422,7 +439,7 @@ export async function executeOpenAiHttpCompletion(spec: OpenAiHttpCompletion, ca
       if (!response.ok) {
         spec.onHttpFailure?.(response.status);
         throw await (spec.failure ?? (failed => openAiHttpFailure(failed, source, {
-          grant: spec.grant, parseQuotaDelay: spec.parseQuotaDelay
+          grant: spec.grant, parseQuotaDelay: spec.parseQuotaDelay, sharedQuotaKey: spec.sharedQuotaKey
         })))(response);
       }
       await spec.acceptResponse?.(response);

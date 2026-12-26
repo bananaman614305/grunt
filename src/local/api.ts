@@ -222,8 +222,9 @@ export function createLocalApp(sources: Sources, options: { cwd?: string; port?:
     };
     return tracked ? withDiagnosticContext(context, run) : run();
   });
-  app.get('/v1/status', c => {
+  app.get('/v1/status', async c => {
     c.header('Cache-Control', 'no-store');
+    await sources.refreshCapacityStatus();
     return c.json(sources.status());
   });
   // SDKs may discard the envelope. Retain only retry constraints, never prompt text or provider messages.
@@ -257,6 +258,7 @@ export function createLocalApp(sources: Sources, options: { cwd?: string; port?:
     const tools = typeof input.toolsRequired === 'boolean' ? input.toolsRequired : entry?.toolsRequired ?? true;
     let retryAt = Infinity;
     const context = entry?.context ?? (c.req.header('x-grunt-context') === 'public' ? { publicContext: true as const } : {});
+    await sources.refreshCapacityStatus();
     const ready = sources.status(context).sources.some(row => {
       // Only the original wire estimate changes when dispatch strips historical images.
       const textOnly = entry?.textOnly && sources.usesTextOnlyInput(row.id) ? entry.textOnly : undefined;
@@ -276,6 +278,7 @@ export function createLocalApp(sources: Sources, options: { cwd?: string; port?:
     let limit: number;
     try { limit = observationLimit(c.req.query('limit')); }
     catch { return c.json({ error: 'Observation limit must be a nonnegative integer' }, 400); }
+    await sources.refreshCapacityStatus();
     return c.json(await observeDaemon(sources, limit, options.observation?.() ?? { port: options.port ?? 8788, startedAt }));
   });
   app.all('/v1/workers/*', removedWorkers);

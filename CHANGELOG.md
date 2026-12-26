@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+## 0.10.91 — 2026-12-26
+
+- Admit the opted-in IFM K2 Horizon route after its attested three-task coding qualification. Other routes keep their existing model scores.
+- Share verified HTTP 429 retry deadlines across local routers using the same direct credential, endpoint and fixed model. Recheck the prepared credential before sending.
+- Report recent provider attempts, rate limits and known token counts in `status --json` using the private routing history database.
+- Add experimental adaptive weighting for automatic draws with multiple eligible routes. It stays off by default.
+
 ## 0.10.90 — 2026-12-26
 
 - Stop an automatic inference-only tool request after 120 seconds on its first attempt if it has produced no usable output and has no eligible backup. Preserve earlier failover when a backup is available (#612).

@@ -1,4 +1,5 @@
 import type { Prior } from './bandit.js';
+import { AdaptiveCapacity } from './adaptive-capacity.js';
 import { UsableOutputShadow } from './usable-output-shadow.js';
 import { configRoot as configDir, gruntEnv } from '../brand.js';
 import {
@@ -151,6 +152,7 @@ export function configure(
   const unrouted = new Set(ids.filter(id => !knownAdapters.has(id) && !localOptIns.has(id) && !isDeclarative(id) && !isDeclarativeApp(id)));
   const routing = !unrouted.size || selection.automatic
     ? { ...(fleetPrior ? { fleetPrior } : {}), registry: routingRegistry, localOptIns, ...(unrouted.size ? { unrouted } : {}),
+      ...(gruntEnv('ADAPTIVE_CAPACITY', env) === '1' ? { adaptiveCapacity: new AdaptiveCapacity() } : {}),
       ...(gruntEnv('ROUTING_SHADOW', env) === '1' ? { usableOutputShadow: new UsableOutputShadow() } : {}) } : undefined;
   if (routing && unrouted.size) {
     console.error(`grunt routing: ${[...unrouted].join(', ')} ${unrouted.size === 1 ? 'is' : 'are'} not in the provider registry, so ${unrouted.size === 1 ? 'it is' : 'they are'} not weighted or sticky-routed; ${unrouted.size === 1 ? 'it runs' : 'they run'} only when named as a model or after every routed source fails.`);

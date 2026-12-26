@@ -24,6 +24,7 @@ export class DelegatingSource implements Source {
   get reportsOutput() { return this.source.reportsOutput ?? false; }
   get reportsProgress() { return this.source.reportsProgress ?? false; }
   get respectQuotaCooldown() { return this.source.respectQuotaCooldown; }
+  get sharedQuotaKey() { return this.source.sharedQuotaKey?.bind(this.source); }
   get availabilityTimeoutMs() { return this.source.availabilityTimeoutMs; }
   get slowUpstream() { return this.source.slowUpstream; }
   get acceptanceTimeoutMs() { return this.source.acceptanceTimeoutMs; }

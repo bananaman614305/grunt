@@ -81,7 +81,7 @@ export const providerFinishReasons = ['stop', 'length', 'tool_calls', 'content_f
 const requestPhases = ['routing', 'checking_routes', 'preparing_handoff'] as const;
 const accountSlots = ['configured', 'anonymous', 'vaulted', 'local_session', 'managed'] as const;
 export const diagnosticPoolStates = ['idle', 'working', 'switching', 'transient_error', 'provider_exhausted', 'globally_exhausted'] as const;
-export const diagnosticRoutingPolicies = ['baseline', 'cost-shadow-v1'] as const;
+export const diagnosticRoutingPolicies = ['baseline', 'cost-shadow-v1', 'adaptive-capacity-v1', 'adaptive-capacity-v1+cost-shadow-v1'] as const;
 
 export type ClientOutputKind = 'text' | 'tool';
 
@@ -196,6 +196,7 @@ export interface DiagnosticSink {
 export interface DiagnosticContext {
   toolChoiceEvidence?: { allConstrained?: boolean };
   providerAccepted?: () => void;
+  providerDispatched?: () => void;
   attemptModel?: { dispatched?: string; served?: string };
   requestId: string;
   kind: typeof diagnosticKinds[number];
@@ -348,6 +349,7 @@ export function observeAccountAvailable(source: string) {
 
 export function observeAttemptDispatch({ maxOutputTokens, constrained = false, ...details }: Pick<DiagnosticEvent, 'model' | 'account'> & { maxOutputTokens?: number | undefined; constrained?: boolean }) {
   const current = currentDiagnosticContext();
+  current?.providerDispatched?.();
   if (current?.attemptModel) {
     delete current.attemptModel.served;
     if (isDiagnosticModel(details.model)) current.attemptModel.dispatched = details.model;
@@ -424,9 +426,11 @@ export function diagnosticFetch(fetcher: typeof fetch, source: string, endpointL
     const started = performance.now(), rawMethod = init?.method ?? (input instanceof Request ? input.method : 'GET');
     const method = rawMethod.toUpperCase();
     const base: SafeDiagnosticMetadata & { source: string } = { source, transport: 'http', ...(method === 'GET' || method === 'POST' ? { httpMethod: method } : {}), ...(endpointLabel ? { endpointLabel } : {}) };
-    const liveness = endpointLabel === 'chat.completions' && method === 'POST' ? providerLiveness() : undefined;
+    const inference = endpointLabel === 'chat.completions' && method === 'POST';
+    const liveness = inference ? providerLiveness() : undefined;
     if (streaming) liveness?.awaitAcceptance();
     try {
+      if (inference) currentDiagnosticContext()?.providerDispatched?.();
       const response = await fetcher(input, init);
       const isSse = response.headers.get('content-type')?.toLowerCase().includes('text/event-stream') ?? false;
       if (response.status === 200 && !isSse) liveness?.accept();

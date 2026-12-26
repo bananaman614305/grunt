@@ -700,16 +700,16 @@ Free capacity and request limits are unpublished. See the
 ### IFM K2 Horizon experimental source
 
 IFM (MBZUAI's Institute of Foundation Models) serves `IFM/K2-Horizon-375B-A23B` at `https://api.ifm.ai/v1`, an
-OpenAI-compatible API. Grunt ships an adapter for it as a local opt-in, not a registry entry: nothing enrolls it,
-and naming it (`npx usegrunt add ifm` or `GRUNT_OPT_IN_SOURCES=ifm`) is the only way to select it. Setup never
-signs up. You create the account and one key yourself, store it in Trusty Squire as service `ifm`, label `Grunt Free`,
+OpenAI-compatible API. Opt in locally with `npx usegrunt add ifm` or `GRUNT_OPT_IN_SOURCES=ifm` and send
+explicit requests with `model: "ifm"`. After opt-in, the qualified route is also eligible for automatic routing.
+You create the account and key yourself, store the key in Trusty Squire as service `ifm`, label `Grunt Free`,
 host `api.ifm.ai`, and Grunt connects it through a scoped grant.
 
 What is established and what is not, as of November 25, 2026:
 
 - Documented by IFM: a 524,288-token context, 10 million prompt plus completion tokens per key per day resetting at
   00:00 UTC, HTTP 429 with `Retry-After` past the cap, OpenAI-style function tools, and `reasoning_content` that must be
-  replayed on later turns.
+  replayed on later turns. [IFM model catalog](https://docs.ifm.ai/docs/model-catalog.md) · [API limits](https://docs.ifm.ai/docs/limits.md)
 - Observed with a key the owner supplied, through the adapter and a Squire egress grant: a 200 reply with the exact
   model, a native tool call, a tool loop that accepted replayed reasoning, a needle plus tool call retrieved at 145,396
   prompt tokens (6.3 s wall) and a needle retrieved at 205,019 prompt tokens (10.5 s wall). Both large requests were
@@ -724,8 +724,25 @@ What is established and what is not, as of November 25, 2026:
   counters (34.56B tokens a day), which describe that host's account, not this key, and are ignored. Reasoning counts
   against the output budget: a 6,000-token budget on a small coding task was spent entirely on reasoning and returned an
   empty length-limited reply, while the same task finished in 813 tokens on a retry, so give coding turns a generous budget.
-- Quality is unproven. IFM's own Terminal-Bench 2.1 score for this model (70.2, or 66.9 after its reward-hacking audit)
-  is below the vendor figures for DeepSeek V4.1 Flash and GLM 5.3 Flash, and no independent coding result was found.
+
+**Qualification as of December 26, 2026**
+
+- An attested `coding-v1` recheck through the installed Grunt adapter passed all three native tool tasks in 12 turns
+  under the default 30-second per-turn limit. The earlier attempt encountered HTTP 503. The recheck used the exact
+  hosted model and a consistent adapter fingerprint. Grunt records the one-time competency score of 1 for the IFM
+  route only. The model family remains unscored for other routes.
+
+- IFM's Terminal-Bench 2.1 self-report is 66.9% after its integrity audit adjusted the original 70.2%.
+  The adjusted result falls below Grunt's 67.07% cutoff against the 90.6% reference for that benchmark version.
+  [IFM benchmark audit](https://ifm.ai/blog/k2/) · [DeepSeek V4.1 Flash model card](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash)
+- Artificial Analysis reports 71.9% on 2.1 and 1.5% on both 4.0 and 4.1 for this exact model. Its 4.1 evaluation
+  uses mini-swe-agent and three repeats across all 66 tasks. DeepSeek V4.1 Flash 1017 scores 32.3% in that evaluation,
+  yielding a 23.91% cutoff under Grunt's relative rule. The 1.5% result also falls below the bundled 28.5% cutoff based on
+  DeepSeek V4.1 Flash 1017's official 38.5% result with Claude Code. The official board has no entry for this model.
+  [K2 Horizon results](https://artificialanalysis.ai/models/k2-horizon-375b-a23b) · [DeepSeek 1017 results](https://artificialanalysis.ai/models/deepseek-v4-1-flash-1017) · [Evaluation method](https://artificialanalysis.ai/methodology/intelligence-benchmarking#terminal-bench-v4-1) · [Official 4.1 leaderboard](https://hub.harborframework.com/orgs/terminal-bench/datasets/terminal-bench/6/leaderboard?leaderboard=4-1-0)
+
+Grunt applies the existing served-context, opt-in, data-sharing and charge checks. A broader family score
+requires evidence against the existing coding benchmark cutoff.
 
 Setup accepts IFM's current data-sharing policy by default. The setup opt-out
 keeps the route off. Grunt sends only the exact model, spaces request starts to the observed guard of two per second (it queues the

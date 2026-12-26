@@ -7,9 +7,9 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import type { Client, Transaction } from '@libsql/client';
-import { sanitizeSafeDiagnosticMetadata } from './diagnostic-types.js';
+import { applyDiagnosticUsage, emptyDiagnosticUsageCounters, isDiagnosticInteger, sanitizeSafeDiagnosticMetadata } from './diagnostic-types.js';
 import { MAX_QUOTA_DELAY_SECONDS } from './quota-timing.js';
-import type { ErrorCode, ModelRequest, SourceError } from './source-contract.js';
+import type { CapacityScopeKey, ErrorCode, ModelRequest, SourceError } from './source-contract.js';
 
 // Consecutive identical failures are counted up to this cap. Only sign-in failures bar a route;
 // every other failure benches it briefly (MAX_BENCH_SECONDS) and the next real request tests it.
@@ -51,6 +51,92 @@ async function writeInputLimit(tx: Transaction, source: string, change: InputLim
 }
 
 export interface RoutingHistorySnapshot { inputLimits?: (InputLimit & { source: string })[]; performance: { source: string; profile: RoutingProfile; value: RoutingPerformance }[]; backoff: { source: string; value: RoutingBackoff }[] }
+
+export type { CapacityScopeKey } from './source-contract.js';
+export const isCapacityScopeKey = (value: unknown): value is CapacityScopeKey =>
+  typeof value === 'string' && /^(?:account|ip|provider):[0-9a-f]{64}$/.test(value);
+export interface CapacityUsage {
+  attempts: number; passed: number; failed: number; cancelled: number; rateLimited: number;
+  inputTokens: number; outputTokens: number; knownInput: number; unknownInput: number; knownOutput: number; unknownOutput: number;
+}
+export interface CapacityQuota { observedAt: number; resetAt: number }
+export interface CapacityScope { source: string; scopeKey: CapacityScopeKey }
+export interface CapacityUsageSample {
+  at: number; outcome: 'passed' | 'failed' | 'cancelled'; rateLimited?: boolean; scopeKey?: CapacityScopeKey;
+  inputTokens?: number; outputTokens?: number;
+}
+export interface CapacitySnapshot {
+  /** Inclusive start of the oldest bucket counted. Boundary buckets may be partial. */
+  from: number; until: number;
+  /** Recorded history spans this window and its retained buckets were not evicted. */
+  complete: boolean;
+  providers: Map<string, CapacityUsage>;
+  scopedUsage: Map<string, Map<CapacityScopeKey, CapacityUsage>>;
+  quota: Map<string, Map<CapacityScopeKey, CapacityQuota>>;
+}
+
+export const CAPACITY_BUCKET_MS = 60_000;
+export const CAPACITY_USAGE_TTL_MS = 2 * 60 * 60 * 1000;
+const capacityUsageLimit = 4096;
+const capacityQuotaLimit = 512;
+const capacityFields = [
+  ['passed', 'passed'], ['failed', 'failed'], ['cancelled', 'cancelled'], ['rateLimited', 'rate_limited'],
+  ['inputTokens', 'in_tokens'], ['outputTokens', 'out_tokens'], ['unknownInput', 'unknown_in'], ['unknownOutput', 'unknown_out']
+] as const;
+const capacityColumns = capacityFields.map(([, column]) => column).join(',');
+const safeCounterMax = Number.MAX_SAFE_INTEGER;
+const capacityBucket = (at: number) => Math.floor(Math.max(0, at) / CAPACITY_BUCKET_MS) * CAPACITY_BUCKET_MS;
+const capacitySchema = `
+  CREATE TABLE IF NOT EXISTS routing_capacity_usage (
+    bucket INTEGER NOT NULL, source TEXT NOT NULL, scope TEXT NOT NULL,
+    ${capacityFields.map(([, column]) => `${column} INTEGER NOT NULL`).join(',')}, PRIMARY KEY(bucket,source,scope)
+  ) WITHOUT ROWID;
+  CREATE TABLE IF NOT EXISTS routing_capacity_meta (
+    id INTEGER PRIMARY KEY CHECK(id=1), firstAt INTEGER NOT NULL, lastAt INTEGER NOT NULL, evictedThrough INTEGER NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS routing_capacity_quota (
+    source TEXT NOT NULL, scope TEXT NOT NULL, observedAt INTEGER NOT NULL, resetAt INTEGER NOT NULL, PRIMARY KEY(source,scope)
+  ) WITHOUT ROWID;
+`;
+const capacityTotals = capacityFields.map(([field, column]) => `min(total(recent.${column}),${safeCounterMax}) AS ${field}`).join(',');
+const capacityEmptyTotals = capacityFields.map(() => 'NULL').join(',');
+const capacityRead = `
+  WITH wanted AS (
+    SELECT DISTINCT json_extract(value,'$[0]') AS source, json_extract(value,'$[1]') AS scope FROM json_each(?)
+  ), recent AS (
+    SELECT * FROM routing_capacity_usage WHERE bucket BETWEEN ? AND ?
+  )
+  SELECT 'usage' AS kind, source, '' AS scope, NULL AS observedAt, NULL AS resetAt, ${capacityTotals},
+    NULL AS firstAt, NULL AS lastAt, NULL AS evictedThrough
+    FROM recent GROUP BY source
+  UNION ALL SELECT 'usage', recent.source, recent.scope, NULL, NULL, ${capacityTotals}, NULL, NULL, NULL
+    FROM recent JOIN wanted USING(source,scope) GROUP BY recent.source,recent.scope
+  UNION ALL SELECT 'quota', q.source, q.scope, q.observedAt, q.resetAt, ${capacityEmptyTotals}, NULL, NULL, NULL
+    FROM routing_capacity_quota q JOIN wanted USING(source,scope) WHERE q.observedAt<=? AND q.resetAt>?
+  UNION ALL SELECT 'meta', NULL, NULL, NULL, NULL, ${capacityEmptyTotals}, firstAt, lastAt, evictedThrough FROM routing_capacity_meta
+`;
+
+function capacityCounters(row: Record<string, unknown>): CapacityUsage | undefined {
+  const { passed, failed, cancelled, rateLimited, inputTokens, outputTokens, unknownInput, unknownOutput } = row;
+  if (!isDiagnosticInteger(passed) || !isDiagnosticInteger(failed) || !isDiagnosticInteger(cancelled) || !isDiagnosticInteger(rateLimited)
+    || !isDiagnosticInteger(inputTokens) || !isDiagnosticInteger(outputTokens) || !isDiagnosticInteger(unknownInput) || !isDiagnosticInteger(unknownOutput)) return;
+  const attempts = Math.min(safeCounterMax, passed + failed + cancelled);
+  if (rateLimited > failed || unknownInput > attempts || unknownOutput > attempts) return;
+  return { attempts, passed, failed, cancelled, rateLimited, inputTokens, outputTokens, unknownInput, unknownOutput,
+    knownInput: attempts - unknownInput, knownOutput: attempts - unknownOutput };
+}
+
+function activeCapacityQuota(observedAt: unknown, resetAt: unknown, now: number): CapacityQuota | undefined {
+  if (!isDiagnosticInteger(observedAt) || !validTime(observedAt) || !isDiagnosticInteger(resetAt) || !validTime(resetAt)
+    || observedAt > now || resetAt <= now || resetAt <= observedAt || resetAt - observedAt > MAX_QUOTA_DELAY_SECONDS * 1000) return;
+  return { observedAt, resetAt };
+}
+
+function setCapacityScope<T>(map: Map<string, Map<CapacityScopeKey, T>>, source: string, key: CapacityScopeKey, value: T) {
+  let scopes = map.get(source);
+  if (!scopes) { scopes = new Map(); map.set(source, scopes); }
+  scopes.set(key, value);
+}
 const workloads = new AsyncLocalStorage<RoutingWorkload>();
 export const activeRoutingWorkload = () => workloads.getStore();
 export function badToolReply(error: SourceError) {
@@ -364,6 +450,8 @@ export class RoutingHistory {
           await tx.execute("DELETE FROM routing_input_limit WHERE model='' OR at<=0");
         }));
       }
+      // These tables are additive so older daemons can still open the same private journal.
+      await history.contended(client => client.executeMultiple(capacitySchema));
       return history;
     } catch (error) { await history.close(); throw error; }
   }
@@ -419,6 +507,95 @@ export class RoutingHistory {
       try { if (!tx.closed) await tx.executeMultiple('ROLLBACK'); }
       finally { tx.close(); }
     }
+  }
+  recordCapacityUsage(source: string, sample: CapacityUsageSample, now = Date.now()): Promise<void> {
+    const { at, outcome, scopeKey } = sample;
+    if (!ID_PATTERN.test(source) || !isDiagnosticInteger(at) || !validTime(at) || !isDiagnosticInteger(now) || !validTime(now) || at > now
+      || (scopeKey !== undefined && !isCapacityScopeKey(scopeKey)) || !['passed', 'failed', 'cancelled'].includes(outcome)) return Promise.reject(unsafe());
+    const cutoff = capacityBucket(now - CAPACITY_USAGE_TTL_MS);
+    const bucket = capacityBucket(at);
+    if (bucket < cutoff) return Promise.resolve();
+    const tokens = emptyDiagnosticUsageCounters();
+    applyDiagnosticUsage(tokens, {
+      ...(isDiagnosticInteger(sample.inputTokens) ? { inputTokens: sample.inputTokens } : {}),
+      ...(isDiagnosticInteger(sample.outputTokens) ? { outputTokens: sample.outputTokens } : {})
+    });
+    const counts = {
+      ...tokens, passed: Number(outcome === 'passed'), failed: Number(outcome === 'failed'), cancelled: Number(outcome === 'cancelled'),
+      rateLimited: Number(outcome === 'failed' && sample.rateLimited === true)
+    };
+    return this.run(() => this.transaction(async tx => {
+      await tx.execute({ sql: 'DELETE FROM routing_capacity_usage WHERE bucket<?', args: [cutoff] });
+      await tx.execute({ sql: `INSERT INTO routing_capacity_usage(bucket,source,scope,${capacityColumns})
+        VALUES (?,?,?,${capacityFields.map(() => '?').join(',')}) ON CONFLICT(bucket,source,scope) DO UPDATE SET
+        ${capacityFields.map(([, column]) => `${column}=min(${column}+excluded.${column},${safeCounterMax})`).join(',')}`,
+      args: [bucket, source, scopeKey ?? '', ...capacityFields.map(([field]) => counts[field])] });
+      const evicted = (await tx.execute({ sql: `SELECT bucket,source,scope FROM routing_capacity_usage
+        ORDER BY bucket DESC,source DESC,scope DESC LIMIT 1 OFFSET ${capacityUsageLimit}`, args: [] })).rows[0];
+      if (evicted && isDiagnosticInteger(evicted.bucket) && typeof evicted.source === 'string' && typeof evicted.scope === 'string') {
+        await tx.execute({ sql: 'DELETE FROM routing_capacity_usage WHERE (bucket,source,scope)<=(?,?,?)', args: [evicted.bucket, evicted.source, evicted.scope] });
+      }
+      // Silence can be downtime or idle time. Resume coverage at the first new observation after a gap.
+      await tx.execute({ sql: `INSERT INTO routing_capacity_meta(id,firstAt,lastAt,evictedThrough) VALUES (1,?,?,?)
+        ON CONFLICT(id) DO UPDATE SET firstAt=CASE WHEN excluded.firstAt>lastAt+${CAPACITY_BUCKET_MS} THEN excluded.firstAt ELSE firstAt END,
+        lastAt=max(lastAt,excluded.lastAt),
+        evictedThrough=max(evictedThrough,excluded.evictedThrough)`, args: [at, at, evicted?.bucket ?? -1] });
+    }));
+  }
+  recordCapacityQuota(source: string, scopeKey: CapacityScopeKey, sample: CapacityQuota, now = Date.now()): Promise<void> {
+    const { observedAt, resetAt } = sample;
+    if (!ID_PATTERN.test(source) || !isCapacityScopeKey(scopeKey) || !isDiagnosticInteger(now) || !validTime(now)
+      || !isDiagnosticInteger(observedAt) || !validTime(observedAt) || observedAt > now || !isDiagnosticInteger(resetAt) || !validTime(resetAt)
+      || resetAt <= observedAt || resetAt - observedAt > MAX_QUOTA_DELAY_SECONDS * 1000) return Promise.reject(unsafe());
+    if (resetAt <= now) return Promise.resolve();
+    return this.run(() => this.transaction(async tx => {
+      await tx.execute({ sql: 'DELETE FROM routing_capacity_quota WHERE resetAt<=?', args: [now] });
+      const { count } = (await tx.execute({ sql: 'SELECT count(*) AS count FROM routing_capacity_quota WHERE (source,scope)<>(?,?)', args: [source, scopeKey] })).rows[0]!;
+      // Never discard another still-active quota observation to make space for a new scope.
+      if (Number(count) >= capacityQuotaLimit) throw unsafe();
+      await tx.execute({ sql: `INSERT INTO routing_capacity_quota(source,scope,observedAt,resetAt) VALUES (?,?,?,?)
+        ON CONFLICT(source,scope) DO UPDATE SET observedAt=excluded.observedAt,resetAt=excluded.resetAt
+        WHERE excluded.resetAt>resetAt OR (excluded.resetAt=resetAt AND excluded.observedAt>observedAt)`,
+      args: [source, scopeKey, observedAt, resetAt] });
+    }));
+  }
+  capacityQuota(source: string, scopeKey: CapacityScopeKey, now = Date.now()): Promise<CapacityQuota | undefined> {
+    if (!ID_PATTERN.test(source) || !isCapacityScopeKey(scopeKey) || !isDiagnosticInteger(now) || !validTime(now)) return Promise.reject(unsafe());
+    return this.run(async () => {
+      const { rows } = await this.contended(client => client.execute({ sql: `SELECT observedAt,resetAt FROM routing_capacity_quota
+        WHERE source=? AND scope=? AND observedAt<=? AND resetAt>?`, args: [source, scopeKey, now, now] }));
+      return activeCapacityQuota(rows[0]?.observedAt, rows[0]?.resetAt, now);
+    });
+  }
+  capacitySnapshot(scopes: readonly CapacityScope[] = [], windowMs = CAPACITY_BUCKET_MS, now = Date.now()): Promise<CapacitySnapshot> {
+    if (!isDiagnosticInteger(windowMs) || windowMs < 1 || windowMs > CAPACITY_USAGE_TTL_MS || !isDiagnosticInteger(now) || !validTime(now)
+      || scopes.length > capacityQuotaLimit || scopes.some(({ source, scopeKey }) => !ID_PATTERN.test(source) || !isCapacityScopeKey(scopeKey))) return Promise.reject(unsafe());
+    const from = capacityBucket(now - windowMs);
+    const wanted = JSON.stringify(scopes.map(({ source, scopeKey }) => [source, scopeKey]));
+    return this.run(async () => {
+      const result: CapacitySnapshot = { from, until: now, complete: false, providers: new Map(), scopedUsage: new Map(), quota: new Map() };
+      const { rows } = await this.contended(client => client.execute({ sql: capacityRead, args: [wanted, from, capacityBucket(now), now, now] }));
+      for (const row of rows) {
+        const { kind, source, scope, observedAt, resetAt } = row;
+        if (kind === 'meta') {
+          const { firstAt, lastAt, evictedThrough } = row;
+          result.complete = validTime(firstAt) && firstAt <= from && validTime(lastAt) && lastAt >= Math.max(from, now - CAPACITY_BUCKET_MS) && lastAt <= now
+            && typeof evictedThrough === 'number' && evictedThrough < from;
+          continue;
+        }
+        if (typeof source !== 'string' || !ID_PATTERN.test(source)) continue;
+        if (kind === 'quota') {
+          const value = activeCapacityQuota(observedAt, resetAt, now);
+          if (value && isCapacityScopeKey(scope)) setCapacityScope(result.quota, source, scope, value);
+        } else if (kind === 'usage') {
+          const value = capacityCounters(row);
+          if (!value) continue;
+          if (scope === '') result.providers.set(source, value);
+          else if (isCapacityScopeKey(scope)) setCapacityScope(result.scopedUsage, source, scope, value);
+        }
+      }
+      return result;
+    });
   }
   updateInputLimit(source: string, change: InputLimitChange, now = Date.now()) {
     if (!ID_PATTERN.test(source) || change.refusal && (!Number.isSafeInteger(change.refusal.ceiling) || change.refusal.ceiling < -1 || !change.refusal.model)) return Promise.reject(unsafe());
