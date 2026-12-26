@@ -31,6 +31,8 @@ it("tracks only the local app, packaged skill, proof adapters, static site, regi
   files.add("scripts/qualify-tool-route.mjs");
   files.add("scripts/sync-model-benchmarks.mjs");
   files.add("scripts/verification-benchmark.ts");
+  files.add("scripts/production-routing-benchmark.ts");
+  files.add("scripts/run-production-routing-benchmark.mjs");
   files.add("skills/grunt-status/SKILL.md");
   for (const path of ["docs/efficiency-round3-results.md", "docs/efficiency-empirical-results.md", "docs/passive-efficiency.md", "scripts/metadata-benchmark.ts", "scripts/routing-replay-benchmark.ts", "scripts/passive-efficiency-collector.py", "scripts/test_passive_efficiency_collector.py"]) files.add(path);
   expect(paths.length).toBeGreaterThan(15);
