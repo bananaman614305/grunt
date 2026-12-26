@@ -363,5 +363,25 @@
       "url": "https://bazaarlink.ai/free",
       "checkedAt": "2026-12-14"
     }
+  },
+  {
+    "family": "K2 Horizon 375B A23B (IFM)",
+    "aliases": [
+      "IFM/K2-Horizon-375B-A23B"
+    ],
+    "score": 0,
+    "routeScores": {
+      "ifm": 1
+    },
+    "source": {
+      "board": "coding-v1",
+      "checkedAt": "2026-12-26",
+      "route": "ifm"
+    },
+    "context": {
+      "tokens": 524288,
+      "url": "https://docs.ifm.ai/docs/model-catalog.md",
+      "checkedAt": "2026-12-26"
+    }
   }
 ]

@@ -3,6 +3,7 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { readModelRecords, type ModelRecord } from '../model-gate.js';
+import { bundledModels } from '../registry.js';
 import {
   DEFAULT_BENCHMARKS_URL,
   DEFAULT_MODELS_DEV_URL,
@@ -125,6 +126,23 @@ function fixtureFetcher({
 }
 
 describe('sync-model-benchmarks', () => {
+  it('keeps the hosted IFM competency record scoped when public family metadata matches its model ID', async () => {
+    const ifm = bundledModels.find(record => record.source?.route === 'ifm')!;
+    const result = await syncModelRecords({
+      records: [ifm],
+      today: '2026-12-26',
+      fetcher: fixtureFetcher({
+        openRouter: { data: [{ id: 'ifm/k2-horizon-375b-a23b', context_length: 128000 }] },
+        benchmarksJson: [{
+          family: 'K2 Horizon 375B A23B', board: 'terminal-bench', raw: 38.5,
+          reference: 38.5, url: DEFAULT_BENCHMARKS_URL
+        }]
+      })
+    });
+    expect(result.records).toEqual([ifm]);
+    expect(result.changes).toEqual([]);
+  });
+
   it('refreshes default Terminal-Bench scores and OpenRouter/models.dev contexts while preserving quiz scores and fresh records', async () => {
     const result = await syncModelRecords({
       records: baseRecords,
