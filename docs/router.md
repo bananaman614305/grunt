@@ -207,16 +207,20 @@ Grunt uses one simple, failure-only switching model for automatic (`model: "grun
   starting together spread over distinct idle routes; with fewer idle routes
   than tasks the rest share as before. The claim is released when the attempt
   succeeds, fails or is cancelled, or the selection is dropped.
-- **Stalled inference.** Each automatic request runs one sequential attempt at a
-  time (no parallel hedging). When another eligible (`score > 0`) backup exists,
-  an unaccepted attempt (including buffered `stream: false` routes) is bounded by
-  `ATTEMPT_ACCEPTANCE_MS` (30 seconds) inside the 45-second failed-attempt
-  recovery budget (`MAX_FAILED_ATTEMPT_BUDGET_MS`). On error, `429`, or
-  pre-acceptance timeout, Grunt records the failure and cooldown, unpins the
-  session's sticky route, and Thompson-samples another eligible `score > 0`
-  route. Once a provider accepts or commits usable output, it binds the session
-  and finishes under its normal silence watchdog. Named sources keep a single
-  uncapped attempt.
+- **Stalled inference.** Automatic requests run attempts sequentially. With an
+  eligible backup, the acceptance cap is 30 seconds on the first attempt and
+  up to 12 seconds during the 45-second failed-attempt recovery budget. Provider
+  acceptance suspends the recovery clock while the provider generates.
+  An automatic tool turn has up to 90 seconds to deliver visible text or a
+  validated reply when a backup is eligible. During recovery that cap can drop
+  to 30 seconds or less to leave time for a backup. A first inference-only tool
+  attempt also has a 120-second ceiling from dispatch when it has no eligible
+  backup. Reasoning and tool fragments can renew the silence watchdog while
+  that deadline is running. Visible output and the start of native work protect
+  the attempt from the pre-output deadline. Grunt records a deadline as a timeout
+  and can retry sequentially on an eligible backup before any output or side
+  effects. If no backup can take over, the client receives HTTP 504. Named
+  sources use a single attempt with the provider watchdog.
 - **Coding tool eligibility.** `toolRoutable` reflects function-tool support, live availability and tool back-off. APIs receive tools via function calling. CLI routes need native MCP or tool hooks to take client tools.
 - **Supported adapters.** APIs and `declarative:app` CLIs are supported under this policy. It applies to `oneshot-exec`, `acp`, `local-http` and `pty-tui` when their transports are implemented.
 - **Scope.** Browser-web-chat and desktop-IDE scraping are outside the adapter policy.
