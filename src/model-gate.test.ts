@@ -14,7 +14,7 @@ import {
   readModelRecords,
   type ModelRecord
 } from './model-gate.js';
-import { adapterErrors, admittedModels, bundledModels, bundledRegistry, modelEvaluations, validateRegistry, type Adapter } from './registry.js';
+import { adapterErrors, admittedModels, bundledModels, bundledRegistry, localOptInAdapters, modelEvaluations, validateRegistry, type Adapter } from './registry.js';
 import { legacyKiloRegistry } from './local/fixtures/kilo-registry.js';
 
 const routeEvaluation = (adapter: Adapter, registry = bundledRegistry) => modelEvaluations(adapter, registry)[0]!.evaluation;
@@ -31,6 +31,32 @@ const orca: Adapter = { id: 'orca-fixture', kind: 'model', modalities: ['text'],
 const houseCli: Adapter = { id: 'house-cli-fixture', kind: 'agent', modalities: ['text'], install: 'npm:qoder', model: 'qoder-auto' };
 
 describe('model gate', () => {
+  it('evaluates IFM K2 Horizon evidence against references for the same benchmark version', () => {
+    // See the dated evidence and primary sources in docs/reference.md.
+    expect(normalizeBenchmarkScore(66.9, 90.6)).toBe(-1);
+    expect(normalizeBenchmarkScore(71.9, 90.6)).toBe(79.4);
+    expect(normalizeBenchmarkScore(1.5, 32.3)).toBe(-1);
+    expect(normalizeBenchmarkScore(1.5, 38.5)).toBe(-1);
+  });
+
+  it('keeps an opted-in IFM model selectable by name while its automatic qualification is pending', () => {
+    const model = 'IFM/K2-Horizon-375B-A23B';
+    const adapter = localOptInAdapters.find(entry => entry.id === 'ifm')!;
+    expect(adapter.model).toBe(model);
+    const pendingRegistry = { ...bundledRegistry, adapters: [adapter], modelScores: [] };
+    expect(admittedModels('ifm', pendingRegistry)).toEqual([model]);
+    expect(dispatchGate.run({ automatic: true }, () => admittedModels('ifm', pendingRegistry))).toEqual([]);
+
+    const fixture: ModelRecord = {
+      family: 'K2 Horizon 375B A23B',
+      score: normalizeBenchmarkScore(28.5, 38.5),
+      context: { tokens: 524288, url: 'https://docs.ifm.ai/docs/model-catalog.md', checkedAt: '2026-12-26' }
+    };
+    const qualifiedRegistry = { ...pendingRegistry, modelScores: [fixture] };
+    expect(dispatchGate.run({ automatic: true }, () => admittedModels('ifm', qualifiedRegistry))).toEqual([model]);
+    expect(effectiveModelScore('ifm', model, qualifiedRegistry.modelScores, MIN_SERVED_CONTEXT - 1)).toBe(-1);
+  });
+
   it('admits only the qualified BazaarLink Flash route without changing OrcaRouter verdicts', () => {
     const model = 'deepseek/deepseek-flash-free';
     expect(evaluateModel('bazaarlink', model, bundledModels)).toMatchObject({
