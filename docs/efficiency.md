@@ -103,6 +103,40 @@ coding-task speedup. For that, compare equivalent tasks and provider conditions,
 count only correctly completed and verified work, and include retries, rework,
 tokens and memory in the result.
 
+### Replay production routing
+
+```bash
+pnpm --silent benchmark:routing > routing-report.json
+```
+
+The report pairs three seeded replays of the same script. Each arm requests
+model `grunt` through the production HTTP app. The control configures one source
+and the full arm uses a weighted pool with multiple candidate sources. Both
+use the production registry gates, availability checks, sticky binding and
+SQLite routing history. Each arm starts with its own empty database. Reopening
+the pool checks that observations and an active quota cooldown persist. Scripted
+OpenAI streams cover cold and warm starts, 4k/32k/96k context, overlapping users,
+quota, cancellation, incomplete tool arguments and a drop after visible text.
+
+JSON output includes dispatch order, retry causes, request outcomes and an
+independent check of the returned answer or fixture tool result. Deadline success
+at 30, 60 and 120 seconds uses all requested tasks as the denominator. The
+p50 and p95 use first usable client output on verified tasks. Missing output,
+failed and cancelled attempt time, and known token counts are reported alongside
+those percentiles. Token totals include the usage the runtime recorded and have
+an explicit missing-usage count. The throughput denominator is elapsed virtual
+time, including the quota reset, with overlap counted once per arm. The report
+also records server handoff and synthetic client receipt timings separately.
+
+The replay uses an in-process HTTP app and synthetic upstream streams. Its
+latencies, throughput and token counts describe only the fixtures. Use
+`benchmark:workload --baseline` or `benchmark:efficiency --replay --baseline`
+with a trusted checkout of 0.10.16 at `433bedbc` for the older fixed-workload
+and fallback comparisons. That release predates the delivery measurements.
+A same-build live evaluation needs an approved budget, whole-session assignment,
+equivalent provider and tool conditions, independent coding-task acceptance
+checks, and confidence intervals from paired tasks or sessions.
+
 ### Retain a usable before/after baseline
 
 New diagnostics stores maintain hourly aggregate counts, duration sums, maxima and
