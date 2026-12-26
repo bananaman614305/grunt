@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+## 0.10.90 — 2026-12-26
+
+- Stop an automatic inference-only tool request after 120 seconds on its first attempt if it has produced no usable output and has no eligible backup. Preserve earlier failover when a backup is available (#612).
+- Prevent managed Pi from automatically replaying a failed request after partial output or tool execution. Test compatibility with Pi 0.85.1 and 0.99.1 (#612).
+- Show time to first text and validated tool delivery separately in local diagnostics. Add an offline routing benchmark and an optional shadow scorer that never sends additional requests or changes the selected route (#612).
+- Restore Kilo and Aperture AI with the zero-priced Particle model (#611).
+- Check that the private file lock directory is writable before acquiring a lock (#607).
+- Allow declarative CLI apps to reauthenticate during recovery and support forced reauthentication (#609). Show Trusty Squire setup blockers as approvals and identify Grunt during sign-in (#608, #610).
+
 ## 0.10.89 — 2026-12-15
 
 - Show recoverable Grunt failovers as amber warnings in Pi instead of red errors while keeping red errors strictly for terminal failures that stop Grunt, with `resumeSteer` gating for partial-output aborts (#605).
