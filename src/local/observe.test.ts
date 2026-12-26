@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
 import { createLocalApp } from './api.js';
+import { emitStreamReasoning } from './attempt-context.js';
 import { DiagnosticsStore } from './diagnostics.js';
 import { observeAttemptDispatch, observeAttemptQueue } from './diagnostic-types.js';
 import { MAX_OBSERVATION_BYTES } from './daemon-client.js';
@@ -116,6 +117,139 @@ it('shows a live queue, failed route, dispatch and first progress before the res
     reply.resolve();
     await turn;
   }
+});
+
+const outputFormats = [
+  { path: 'chat/completions', conversation: 'messages', tools: { tools: [{ type: 'function', function: { name: 'lookup' } }], tool_choice: 'required' }, terminal: '[DONE]' },
+  { path: 'messages', conversation: 'messages', tools: { tools: [{ name: 'lookup', input_schema: { type: 'object' } }], tool_choice: { type: 'any' } }, terminal: 'event: message_stop' },
+  { path: 'responses', conversation: 'input', tools: { tools: [{ type: 'function', name: 'lookup' }], tool_choice: 'required' }, terminal: 'event: response.completed' }
+];
+
+it.each(outputFormats)('observes delivered output for $path across live, buffered and JSON replies', async ({ path, conversation, tools, terminal }) => {
+  const { app, store } = await localApp([{ id: 'output-fixture', supportsFunctionTools: true, available: async () => true,
+    complete: async request => {
+      const call = { id: 'call_test', type: 'function' as const, function: { name: 'lookup', arguments: '{"path":"private-argument"}' } };
+      if (request.stream && request.tools.length) {
+        emitStreamText('discarded-preamble');
+        return { text: '', calls: [call] };
+      }
+      if (request.stream) {
+        emitStreamText('   ');
+        emitStreamReasoning('invisible-plan');
+        emitStreamText('first-visible');
+        emitStreamText(' second-visible');
+      }
+      return { text: 'first-visible second-visible', ...(!request.stream ? { calls: [call] } : {}) };
+    } }]);
+  const turnId = randomUUID();
+  const call = async (mode: 'json' | 'live' | 'buffered') => {
+    const stream = mode !== 'json';
+    const response = await app.request(`${host}/v1/${path}`, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Grunt-Turn-Id': turnId },
+      body: JSON.stringify({ model: 'grunt', stream, [conversation]: [{ role: 'user', content: 'Inspect the fixture.' }], ...(mode === 'live' ? {} : tools) }) });
+    expect(response.status).toBe(200);
+    const body = await response.text();
+    if (stream) {
+      expect(response.headers.get('Content-Type')).toBe('text/event-stream');
+      expect(response.headers.get('Cache-Control')).toBe('no-cache');
+      expect(body).toContain(terminal);
+    }
+    expect(body.includes('first-visible')).toBe(mode !== 'buffered');
+    expect(body.includes('call_test')).toBe(mode !== 'live');
+    expect(body).not.toContain('discarded-preamble');
+    const id = response.headers.get('X-Grunt-Request-Id')!;
+    const { events } = await store.trace(id);
+    expect(events.find(event => event.type === 'request.start')?.turnId).toBe(turnId);
+    const writes = events.filter(event => event.type === 'request.first_text' || event.type === 'request.first_tool');
+    expect(writes.map(event => event.type)).toEqual(mode === 'json' ? ['request.first_text', 'request.first_tool']
+      : mode === 'live' ? ['request.first_text'] : ['request.first_tool']);
+    expect(writes.every(event => event.outputDelivery === (stream ? 'sse' : 'json') && event.durationMs! >= 0)).toBe(true);
+    expect(JSON.stringify(events)).not.toMatch(/discarded-preamble|first-visible|private-argument|invisible-plan/);
+    const observed = (await (await app.request(`${host}/v1/observe`)).json() as Observation).completed.find(request => request.id === id);
+    expect(observed).toMatchObject({ turnId, usableOutputObserved: true,
+      firstTextMs: writes.find(event => event.type === 'request.first_text')?.durationMs ?? null,
+      firstToolMs: writes.find(event => event.type === 'request.first_tool')?.durationMs ?? null,
+      firstUsableOutputMs: writes[0]?.durationMs, outputDelivery: stream ? 'sse' : 'json' });
+    return id;
+  };
+  expect(new Set([await call('live'), await call('buffered'), await call('json')]).size).toBe(3);
+});
+
+it.each(outputFormats)('omits $path output for rejected tool calls, reasoning and buffered preambles', async ({ path, conversation, tools }) => {
+  const { app, store } = await localApp([{ id: 'tool-fixture', supportsFunctionTools: true, available: async () => true,
+    complete: async () => {
+      emitStreamReasoning('private-reasoning');
+      emitStreamText('discarded-preamble');
+      return { text: '', calls: [{ id: 'call_bad', type: 'function', function: { name: 'lookup', arguments: '{"unfinished":' } }] };
+    } }]);
+  const response = await app.request(`${host}/v1/${path}`, { method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ model: 'grunt', stream: true, [conversation]: [{ role: 'user', content: 'Inspect the fixture.' }], ...tools }) });
+  expect(response.status).toBeGreaterThanOrEqual(400);
+  expect(await response.text()).not.toMatch(/discarded-preamble|private-reasoning|call_bad|unfinished/);
+  const { events } = await store.trace(response.headers.get('X-Grunt-Request-Id')!);
+  expect(events.find(event => event.type === 'attempt.finish')).toMatchObject({ failureReason: 'response_tools' });
+  expect(events.find(event => event.type === 'request.finish')).toMatchObject({ outcome: 'failed', usableOutputObserved: false });
+  expect(events.some(event => event.type === 'request.first_text' || event.type === 'request.first_tool')).toBe(false);
+});
+
+it.each([false, true])('cancels the provider on disconnect and preserves only output already written (visible=%s)', async visible => {
+  const cancelled = Promise.withResolvers<void>();
+  const { app, store } = await localApp([{ id: 'waiting-fixture', available: async () => true, complete: async (_request, signal) => {
+    emitStreamText('   ');
+    emitStreamText('visible-text');
+    await new Promise<void>(resolve => signal.addEventListener('abort', () => { cancelled.resolve(); resolve(); }, { once: true }));
+    signal.throwIfAborted();
+    return { text: '' };
+  } }]);
+  const response = await app.request(`${host}/v1/${visible ? 'chat/completions' : 'responses'}`, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Grunt-Turn-Id': 'private-turn' },
+    body: JSON.stringify({ model: 'grunt', stream: true, [visible ? 'messages' : 'input']: [{ role: 'user', content: 'Inspect the fixture.' }] }) });
+  const reader = response.body!.getReader();
+  await reader.read();
+  if (visible) expect(new TextDecoder().decode((await reader.read()).value)).toContain('visible-text');
+  const waiting = visible ? reader.read() : undefined;
+  await reader.cancel();
+  await cancelled.promise;
+  if (waiting) await expect(waiting).resolves.toMatchObject({ done: true });
+  const { events } = await store.trace(response.headers.get('X-Grunt-Request-Id')!);
+  expect(events.find(event => event.type === 'request.finish')).toMatchObject({ outcome: 'cancelled', usableOutputObserved: visible });
+  expect(events.some(event => event.type === 'request.first_text')).toBe(visible);
+  expect(events[0]).not.toHaveProperty('turnId');
+});
+
+it('excludes a failed client write even when the provider returned valid output', async () => {
+  const { app, store } = await localApp([{ id: 'write-fixture', available: async () => true, complete: async () => ({ text: 'never-written' }) }]);
+  const original = WritableStreamDefaultWriter.prototype.write;
+  const write = vi.spyOn(WritableStreamDefaultWriter.prototype, 'write').mockImplementation(function (this: WritableStreamDefaultWriter, value: unknown) {
+    if (value instanceof Uint8Array && new TextDecoder().decode(value).includes('never-written')) return Promise.reject(new Error('scripted write failure'));
+    return original.call(this, value);
+  });
+  try {
+    const response = await app.request(`${host}/v1/chat/completions`, { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ model: 'grunt', stream: true, messages: [{ role: 'user', content: 'Inspect the fixture.' }] }) });
+    expect(await response.text()).not.toContain('never-written');
+    const { events } = await store.trace(response.headers.get('X-Grunt-Request-Id')!);
+    expect(events.find(event => event.type === 'request.finish')).toMatchObject({ outcome: 'failed', usableOutputObserved: false });
+    expect(events.map(event => event.type)).toContain('request.output');
+    expect(events.map(event => event.type)).not.toContain('request.first_text');
+  } finally { write.mockRestore(); }
+});
+
+it('keeps visible output and typed attempt failure when the upstream stream drops', async () => {
+  const { app, store } = await localApp([{ id: 'dropping-fixture', available: async () => true, complete: async () => {
+    emitStreamText('visible-before-drop');
+    const error = new SourceError('upstream', 'private-error', undefined, undefined, { failureReason: 'stream_cleanup' });
+    error.replay = 'unsafe';
+    error.failureCause = 'transient';
+    throw error;
+  } }]);
+  const response = await app.request(`${host}/v1/chat/completions`, { method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ model: 'grunt', stream: true, messages: [{ role: 'user', content: 'Inspect the fixture.' }] }) });
+  expect(await response.text()).toContain('visible-before-drop');
+  const id = response.headers.get('X-Grunt-Request-Id')!;
+  const { events } = await store.trace(id);
+  expect(events.find(event => event.type === 'request.finish')).toMatchObject({ outcome: 'failed', usableOutputObserved: true });
+  const observed = (await (await app.request(`${host}/v1/observe`)).json() as Observation).completed.find(request => request.id === id);
+  expect(observed).toMatchObject({ firstUsableOutputMs: expect.any(Number), poolState: expect.any(String),
+    lastAttemptFailure: { errorCode: 'upstream', failureReason: 'stream_cleanup', providerFailureCause: 'transient' } });
 });
 
 it('uses the existing journal for recent history and the same local response for CLI output', async () => {

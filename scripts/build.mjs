@@ -1,7 +1,8 @@
 import { build } from 'esbuild';
 import { execFileSync } from 'node:child_process';
-import { copyFile, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
-import { join, resolve } from 'node:path';
+import { createHash } from 'node:crypto';
+import { chmod, copyFile, mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { bundleOpenCodeRuntimePlugin } from '../src/local/opencode-runtime-bundle.mjs';
 
@@ -12,9 +13,11 @@ if (posthogKey && !/^phc_[A-Za-z0-9_-]+$/.test(posthogKey)) throw new Error('POS
 
 async function bundleDaemon(outfile, openCodePluginSource) {
   const pluginSource = openCodePluginSource ?? await bundleOpenCodeRuntimePlugin();
-  await build({
+  const buildMarker = 'grunt-daemon-build-revision-placeholder';
+  const output = await build({
     entryPoints: [fileURLToPath(new URL('../src/local/main.ts', import.meta.url))],
     outfile,
+    write: false,
     bundle: true,
     platform: 'node',
     target: 'node22',
@@ -30,11 +33,22 @@ async function bundleDaemon(outfile, openCodePluginSource) {
       GRUNT_OPENAI_ROUTES: await readFile('registry/openai-routes.json', 'utf8'),
       GRUNT_DAEMON_BUNDLE: 'true',
       GRUNT_BUNDLED_VERSION: JSON.stringify(version),
+      GRUNT_BUNDLED_BUILD: JSON.stringify(buildMarker),
       GRUNT_POSTHOG_KEY: JSON.stringify(posthogKey),
       GRUNT_OPENCODE_RUNTIME_PLUGIN: JSON.stringify(pluginSource)
     },
     banner: { js: "import { createRequire as gruntCreateRequire } from 'node:module'; const require = gruntCreateRequire(import.meta.url);" },
   });
+  const bundle = output.outputFiles[0].text;
+  const marker = JSON.stringify(buildMarker);
+  const offset = bundle.indexOf(marker);
+  if (offset === -1 || offset !== bundle.lastIndexOf(marker)) throw new Error('Expected one daemon build revision placeholder');
+  const revision = createHash('sha256').update(bundle).digest('hex');
+  await mkdir(dirname(outfile), { recursive: true });
+  await writeFile(outfile, bundle.replace(marker, JSON.stringify(revision)), { mode: 0o777 });
+  // Match esbuild's executable shebang output, including when overwriting a file.
+  const permissions = (await stat(outfile)).mode & 0o777;
+  await chmod(outfile, permissions | ((permissions & 0o444) >> 2));
 }
 
 if (process.argv[2] === '--daemon-only') {

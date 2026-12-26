@@ -2,7 +2,6 @@ import { textOnlyImageHistory } from './image-input.js';
 import { publicRepositoryLookup } from './public-repository.js';
 import { Hono } from 'hono';
 import type { Context } from 'hono';
-import { streamSSE } from 'hono/streaming';
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdir } from 'node:fs/promises';
 import { stateRoot } from '../brand.js';
@@ -11,12 +10,12 @@ import { housekeeping, taskTurns } from './harness.js';
 import { PoolExhaustedError, RequestError, SourceError, answeredBy, answeredModel, completionResponseBytes, estimatedInputTokens, estimatedRequestBytes, isLocalLimitReason, messageText, needsFunctionTools, observeRequestInput } from './source-contract.js';
 import type { Completion, ModelRequest } from './source-contract.js';
 import { decodeModelSettings, object, wireCodec } from './api-codecs.js';
-import type { InferenceEndpoint, retryDisposition } from './api-codecs.js';
+import type { Frame, InferenceEndpoint, retryDisposition } from './api-codecs.js';
 import { currentStreamReplyId, takeBufferedStreamReasoning, withVerifiedCredentialCapture } from './attempt-context.js';
 import { AccountParkingError } from './provider-error.js';
 import type { Sources } from './source.js';
 import type { StreamTextObserver } from './attempt-context.js';
-import { DiagnosticInputError, currentDiagnosticContext, withDiagnosticContext } from './diagnostic-types.js';
+import { DiagnosticInputError, currentDiagnosticContext, diagnosticTurnId, withDiagnosticContext } from './diagnostic-types.js';
 import type { DiagnosticContext } from './diagnostic-types.js';
 import { OBSERVATION_PATH, observationLimit, observeDaemon } from './observe.js';
 import type { ObservationRuntime } from './observe.js';
@@ -165,15 +164,35 @@ export function createLocalApp(sources: Sources, options: { cwd?: string; port?:
     const tracked = endpoint !== undefined;
     const store = sources.diagnosticStore(), requestId = randomUUID(), started = Date.now(), startedMono = performance.now();
     const context: DiagnosticContext = { requestId, kind: 'user', actor: 'client', requestRecorded: true, ...(store ? { sink: store } : {}) };
+    let textWritten = false, toolWritten = false;
     const json = c.req.header('content-type')?.split(';')[0]?.trim().toLowerCase() === 'application/json';
     if (tracked) {
       c.header('X-Grunt-Request-Id', requestId);
+      const turnId = c.req.header('X-Grunt-Turn-Id');
+      context.recordClientOutput = (kind, outputDelivery, source) => {
+        if (context.local || !store && !context.usableOutput?.record) return;
+        if (kind === 'text') {
+          if (textWritten) return;
+          textWritten = true;
+        } else {
+          if (toolWritten) return;
+          toolWritten = true;
+        }
+        const now = performance.now();
+        store?.record({ version: 1, id: randomUUID(), at: Date.now(), requestId, kind: context.kind, endpoint,
+          type: kind === 'text' ? 'request.first_text' : 'request.first_tool', outputDelivery,
+          durationMs: Math.max(0, now - startedMono), ...(source ? { source } : {}) });
+        if (source) {
+          try { context.usableOutput?.record?.({ source, kind, at: now }); } catch { /* Shadow measurement must not affect replies. */ }
+        }
+      };
       const caller = c.req.header('x-grunt-caller')?.toLowerCase()
         ?? callerAgents.find(([, pattern]) => pattern.test(c.req.header('user-agent') ?? ''))?.[0];
       const parsed = json ? await c.req.json().then(body => ({ body: object(body) }), (error: unknown) => ({ error })) : undefined;
       if (parsed) c.set('inferenceBody', parsed);
       const composition = store && parsed && 'body' in parsed ? wireCodec(endpoint).measureComposition(parsed.body) : undefined;
       store?.record({ version: 1, id: randomUUID(), at: started, requestId, kind: 'user', actor: 'client', type: 'request.start', endpoint,
+        ...(turnId && diagnosticTurnId.test(turnId) ? { turnId } : {}),
         ...(caller === undefined ? {} : { caller }), ...(composition ? { requestComposition: composition } : {}) });
     }
     let status: number | undefined;
@@ -187,6 +206,7 @@ export function createLocalApp(sources: Sources, options: { cwd?: string; port?:
           const httpStatus = status ?? c.res.status, source = c.res.headers.get('X-Grunt-Source'), model = c.res.headers.get('X-Grunt-Model');
           store?.record({ version: 1, id: randomUUID(), at: Date.now(), requestId, kind: context.kind, type: 'request.finish', httpStatus,
             durationMs: Math.max(0, performance.now() - startedMono), outcome: (cancelled || c.req.raw.signal.aborted) ? 'cancelled' : httpStatus >= 400 || context.errorCode ? 'failed' : 'passed',
+            usableOutputObserved: textWritten || toolWritten, ...(context.poolState ? { poolState: context.poolState } : {}),
             ...(source ? { source } : {}), ...(model ? { model } : {}), ...(context.local ? { reason: 'local' } : {}), ...(context.errorCode ? { errorCode: context.errorCode } : {}),
             ...(context.scoredPoolDepth === undefined ? {} : { scoredPoolDepth: context.scoredPoolDepth }),
             ...(context.sessionExhaustionMs === undefined ? {} : { sessionExhaustionMs: context.sessionExhaustionMs }),
@@ -373,32 +393,62 @@ export function createLocalApp(sources: Sources, options: { cwd?: string; port?:
           }
         }
         if (model) c.header('X-Grunt-Model', model);
-        c.header('X-Grunt-Pool-State', sources.poolState());
+        const poolState = sources.poolState();
+        if (context) context.poolState = poolState;
+        c.header('X-Grunt-Pool-State', poolState);
         if (sources.preparing.size) c.header('X-Grunt-Preparing', [...sources.preparing].join(','));
       };
-      const sendStream = (write: Parameters<typeof streamSSE>[1]) => {
+      const sendStream = (source: string | undefined, write: (writeFrame: (frame: Frame) => Promise<void>) => Promise<void>) => {
         let finish!: (cancelled: boolean) => void;
         c.set('streamFinished', new Promise<boolean>(resolve => { finish = resolve; }));
-        return streamSSE(c, async stream => {
-          const abort = () => stream.abort();
-          stream.onAbort(() => { controller.abort(); finish(true); });
-          c.req.raw.signal.addEventListener('abort', abort, { once: true });
-          try {
-            if (signal.aborted) abort();
-            else await write(stream);
-          } catch (error) {
-            if (context) context.errorCode = 'upstream';
-            throw error;
-          } finally {
-            c.req.raw.signal.removeEventListener('abort', abort);
-            finish(signal.aborted);
-          }
+        const { readable, writable } = new TransformStream<Uint8Array>();
+        const reader = readable.getReader(), writer = writable.getWriter(), encoder = new TextEncoder();
+        const disconnect = () => {
+          controller.abort();
+          void reader.cancel().catch(() => {});
+        };
+        const body = new ReadableStream<Uint8Array>({
+          async pull(output) {
+            const chunk = await reader.read();
+            if (chunk.done) output.close();
+            else output.enqueue(chunk.value);
+          },
+          cancel: disconnect
         });
+        c.req.raw.signal.addEventListener('abort', disconnect, { once: true });
+        const writeFrame = async (frame: Frame) => {
+          signal.throwIfAborted();
+          const event = frame.event ? `event: ${frame.event}\n` : '';
+          const data = frame.data.split(/\r\n|\r|\n/).map(line => `data: ${line}`).join('\n');
+          // Hono's SSE writer suppresses stream errors. Observe only a fulfilled write.
+          await writer.write(encoder.encode(`${event}${data}\n\n`));
+          if (frame.output) context?.recordClientOutput?.(frame.output, 'sse', source);
+        };
+        void (async () => {
+          try {
+            if (signal.aborted) disconnect();
+            else await write(writeFrame);
+          } catch {
+            if (context && !signal.aborted) context.errorCode = 'upstream';
+          } finally {
+            c.req.raw.signal.removeEventListener('abort', disconnect);
+            finish(signal.aborted);
+            await writer.close().catch(() => {});
+          }
+        })();
+        c.header('Transfer-Encoding', 'chunked');
+        c.header('Content-Type', 'text/event-stream');
+        c.header('Cache-Control', 'no-cache');
+        c.header('Connection', 'keep-alive');
+        return c.newResponse(body);
       };
       const session = cleanSessionId(c.req.header('x-grunt-session-id'));
       const failure = (e: unknown) => {
         const err = e instanceof SourceError ? e : new SourceError('upstream', 'grunt source failed');
-        if (context) context.errorCode = signal.aborted ? 'cancelled' : err.code;
+        if (context) {
+          context.errorCode = signal.aborted ? 'cancelled' : err.code;
+          context.poolState = err instanceof PoolExhaustedError ? err.poolState : sources.poolState();
+        }
         const reason = err.diagnostics?.failureReason;
         if (context && !signal.aborted && err.code === 'quota' && isLocalLimitReason(reason)) context.localLimit = reason;
         return err;
@@ -406,13 +456,21 @@ export function createLocalApp(sources: Sources, options: { cwd?: string; port?:
       const bufferedReply = (completion: Completion) => {
         signal.throwIfAborted();
         if (context) context.responseBytes = completionResponseBytes(completion);
-        replyHeaders(answeredBy.get(completion), answeredModel.get(completion));
+        const source = answeredBy.get(completion);
+        replyHeaders(source, answeredModel.get(completion));
         const { value, responseId } = codec.encode(completion, request.model, request.responseNamespaces);
         if (session) failures.delete(session);
         if (responseId) rememberResponseSession(responseId, request);
-        if (!request.stream) return c.json(value);
-        return sendStream(async stream => {
-          for (const event of codec.events(value, { includeUsage })) await stream.writeSSE(event);
+        if (!request.stream) {
+          const response = c.json(value);
+          if (!signal.aborted) {
+            if (/\S/.test(completion.text)) context?.recordClientOutput?.('text', 'json', source);
+            if (completion.calls?.length) context?.recordClientOutput?.('tool', 'json', source);
+          }
+          return response;
+        }
+        return sendStream(source, async write => {
+          for (const event of codec.events(value, { includeUsage })) await write(event);
         });
       };
       try {
@@ -475,8 +533,8 @@ export function createLocalApp(sources: Sources, options: { cwd?: string; port?:
             return bufferedReply(completionResult!);
           }
           replyHeaders(startedSource, startedModel);
-          return sendStream(async stream => {
-            stream.onAbort(notify);
+          return sendStream(startedSource, async write => {
+            signal.addEventListener('abort', notify, { once: true });
             const nextChunk = async (): Promise<{ kind: 'text' | 'reasoning'; text: string } | undefined> => {
               while (!queue.length && !done && !signal.aborted) {
                 await new Promise<void>(resolve => { wake = resolve; });
@@ -487,18 +545,19 @@ export function createLocalApp(sources: Sources, options: { cwd?: string; port?:
             };
             const live = codec.openLiveStream(request.model, request.responseNamespaces, includeUsage);
             if (live.responseId) rememberResponseSession(live.responseId, request);
-            for (const event of live.start) await stream.writeSSE(event);
+            for (const event of live.start) await write(event);
             for (let item = await nextChunk(); item !== undefined; item = await nextChunk()) {
-              for (const event of live.delta(item.kind, item.text)) await stream.writeSSE(event);
+              for (const event of live.delta(item.kind, item.text)) await write(event);
             }
             if (signal.aborted) return;
             if (completionError !== undefined || !completionResult) {
-              await stream.writeSSE(live.fail(failure(completionError)));
+              await write(live.fail(failure(completionError)));
               return;
             }
             if (session) failures.delete(session);
             if (context) context.responseBytes = completionResponseBytes(completionResult, live.includesFinalText ? undefined : context.responseBytes);
-            for (const event of live.finish(completionResult)) await stream.writeSSE(event);
+            for (const event of live.finish(completionResult)) await write(event);
+            if (context?.sink) context.poolState = sources.poolState();
           });
         }
         return bufferedReply(await complete(signal));
@@ -524,7 +583,7 @@ export function createLocalApp(sources: Sources, options: { cwd?: string; port?:
           if (failures.size > 1024) failures.delete(failures.keys().next().value!);
         }
         if (sources.preparing.size) c.header('X-Grunt-Preparing', [...sources.preparing].join(','));
-        const poolState = err instanceof PoolExhaustedError ? err.poolState : sources.poolState();
+        const poolState = context?.poolState ?? sources.poolState();
         c.header('X-Grunt-Pool-State', poolState);
         if (err instanceof AccountParkingError) return c.json(body, 403);
         // An empty or benched pool is a wait, not a payment demand: benches are short and clients such as

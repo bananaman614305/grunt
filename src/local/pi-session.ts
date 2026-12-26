@@ -9,7 +9,7 @@ import { carryOverPiReport } from './pi-carryover.js';
 import type { PiCarryoverMessage } from './pi-carryover.js';
 import {
   formatGruntFailoverWarning,
-  gruntRouteError,
+  classifyGruntRouteError,
   resolveGruntBaseUrl,
   resumePiTurn,
   waitForGruntFailover,
@@ -50,11 +50,15 @@ interface PiSessionBeforeTreeEvent { preparation: PiCompactPreparation }
 interface PiProviderHeadersEvent { headers: Record<string, string> }
 interface PiHookEvents extends PiToolHookEvents {
   tool_call: [event: PiToolCallEvent, ctx: PiSessionContext];
+  tool_execution_start: [event: unknown, ctx: PiSessionContext];
   tool_result: [event: PiToolResultEvent, ctx: PiSessionContext];
-  message_end: [event: Parameters<PiContextHooks['messageEnd']>[0], ctx: PiSessionContext];
+  message_update: [event: { message: PiAgentMessage }, ctx: PiSessionContext];
+  message_end: [event: { message: PiMessage & PiAgentMessage }, ctx: PiSessionContext];
   context: [event: Parameters<PiContextHooks['context']>[0], ctx: PiSessionContext];
   input: [event: PiInputEvent, ctx: PiSessionContext];
   before_agent_start: [event: PiBeforeAgentStartEvent, ctx: PiSessionContext];
+  agent_start: [event: unknown, ctx: PiSessionContext];
+  agent_settled: [event: unknown, ctx: PiSessionContext];
   session_before_compact: [event: PiSessionBeforeCompactEvent, ctx: PiSessionContext];
   session_before_tree: [event: PiSessionBeforeTreeEvent, ctx: PiSessionContext];
   session_compact: [event: RuntimeEntry, ctx: PiSessionContext];
@@ -177,7 +181,17 @@ export default function gruntSessionExtension(pi: PiRuntime, nativePi?: PiToolsB
   let managedRead = false;
   let activeCtx: PiSessionContext | undefined;
   let providerRegistered = false;
+  let turnId: string | undefined;
+  let turnExposedOutput = false;
+  let turnStartedTool = false;
+  const replayBlocked = () => turnExposedOutput || turnStartedTool;
+  const resetTurn = (ctx?: PiSessionContext) => {
+    turnId = ctx?.model?.provider === 'grunt' ? randomUUID() : undefined;
+    turnExposedOutput = false;
+    turnStartedTool = false;
+  };
   const handledStreamErrors = new WeakSet<object>();
+  const completedRouteErrors = new WeakMap<object, GruntRouteError | 'terminal'>();
   let lastWrapperError: { errorMessage?: string | undefined; timestamp?: number | undefined } | undefined;
   const recordWrapperError = (message: PiAgentMessage | undefined) => {
     if (!message || typeof message !== 'object') return;
@@ -234,7 +248,9 @@ export default function gruntSessionExtension(pi: PiRuntime, nativePi?: PiToolsB
           }
           let inner: PiAssistantMessageEventStream;
           try {
-            inner = innerStreamSimple(model, context, options);
+            // Grunt owns route failover. Pi's adapter can retry HTTP failures
+            // before it emits a stream event unless this dispatch disables it.
+            inner = innerStreamSimple(model, context, { ...options, maxRetries: 0 });
           } catch (err) {
             const reason = signal?.aborted ? 'aborted' : 'error';
             const message = buildTerminalMessage(
@@ -256,10 +272,10 @@ export default function gruntSessionExtension(pi: PiRuntime, nativePi?: PiToolsB
             }
             if (event.type === 'error') {
               const errorEvent = event as { type: 'error'; reason: 'error' | 'aborted'; error: PiAgentMessage };
-              const routeError = !emittedOutput && errorEvent.reason === 'error'
+              const routeError = !replayBlocked() && errorEvent.reason === 'error'
                 && errorEvent.error?.stopReason !== 'aborted' && !signal?.aborted
-                ? gruntRouteError(errorEvent.error?.errorMessage) : null;
-              if (routeError && resolveGruntBaseUrl(activeCtx, model)) {
+                ? classifyGruntRouteError(errorEvent.error?.errorMessage) : null;
+              if (routeError && routeError !== 'terminal' && resolveGruntBaseUrl(activeCtx, model)) {
                 retryableFailure = { event: errorEvent, routeError, message: errorEvent.error };
                 break;
               }
@@ -280,6 +296,7 @@ export default function gruntSessionExtension(pi: PiRuntime, nativePi?: PiToolsB
             }
             if (!emittedOutput) {
               emittedOutput = true;
+              turnExposedOutput = true;
               clearWorking();
               resumeBackoffMs = RESUME_BACKOFF_BASE_MS;
               lastWrapperError = undefined;
@@ -403,6 +420,7 @@ export default function gruntSessionExtension(pi: PiRuntime, nativePi?: PiToolsB
 
   pi.on('session_start', (event, ctx) => {
     resumeBackoffMs = RESUME_BACKOFF_BASE_MS;
+    resetTurn();
     piContext = undefined;
     receipts = undefined;
     compactedState = undefined;
@@ -411,6 +429,10 @@ export default function gruntSessionExtension(pi: PiRuntime, nativePi?: PiToolsB
     ensureGruntStreamWrapper(ctx);
     syncGruntTools(ctx?.model);
     if (carryOver && ctx?.model?.provider === 'grunt') return carryOverPiReport(pi, event, ctx);
+  });
+
+  pi.on('tool_execution_start', (_event, ctx) => {
+    if (resumeSteer && ctx.model?.provider === 'grunt') turnStartedTool = true;
   });
 
   pi.on('tool_call', async (event, ctx) => {
@@ -438,10 +460,44 @@ export default function gruntSessionExtension(pi: PiRuntime, nativePi?: PiToolsB
     return context?.toolResult(event, ctx);
   });
 
+  pi.on('message_update', ({ message }) => {
+    if (resumeSteer && message.provider === 'grunt' && hasAssistantOutput(message)) turnExposedOutput = true;
+  });
+
   pi.on('message_end', async (event, ctx) => {
-    if (ctx?.model?.provider === 'grunt' && event.message.role === 'assistant') {
-      (await loadPiContext())?.messageEnd?.(event, ctx);
+    const { message } = event;
+    if (ctx.model?.provider !== 'grunt' || message.role !== 'assistant') return;
+    (await loadPiContext())?.messageEnd?.(event, ctx);
+    if (!resumeSteer || message.provider !== 'grunt') return;
+    turnExposedOutput ||= hasAssistantOutput(message);
+
+    if (message.stopReason !== 'error' && message.stopReason !== 'length') return;
+    const overflow = piAi?.isContextOverflow?.(message, ctx.model.contextWindow);
+    const nativeRetry = message.stopReason === 'error' && (piAi?.isRetryableAssistantError?.(message) ?? true);
+    const lengthRecovery = message.stopReason === 'length' && piAi?.isRecoverableLength?.(message, ctx.model.maxTokens ?? 0);
+
+    // Pi classifies the saved message after agent_end, before its retry timer
+    // exists. Preserve output and errors that already stop without a replay.
+    if (replayBlocked() && (nativeRetry || overflow || lengthRecovery)) {
+      const errorMessage = turnStartedTool
+        ? 'Grunt stopped after tool execution. Continue manually from the existing tool results.'
+        : 'Grunt response interrupted after output. Continue manually.';
+      return { message: { ...message, stopReason: 'error', errorMessage } };
     }
+
+    // Before output, preserve native overflow recovery and failures outside
+    // Grunt's route policy. Save route details for the agent_end fallback.
+    if (!nativeRetry || overflow) return;
+    const routeError = classifyGruntRouteError(message.errorMessage);
+    if (!routeError) return;
+    const terminalMessage = {
+      ...message,
+      errorMessage: 'Grunt could not complete the request. Check Grunt status before starting another request.'
+    };
+    const disposition = wasHandledByWrapper(message) ? 'terminal' : routeError;
+    completedRouteErrors.set(message, disposition);
+    completedRouteErrors.set(terminalMessage, disposition);
+    return { message: terminalMessage };
   });
 
   pi.on('context', async (event, ctx) => {
@@ -485,6 +541,7 @@ export default function gruntSessionExtension(pi: PiRuntime, nativePi?: PiToolsB
   }
 
   pi.on('before_agent_start', async (event, ctx) => {
+    resetTurn(ctx);
     compactedState = undefined;
     lastWrapperError = undefined;
     ensureGruntStreamWrapper(ctx);
@@ -493,6 +550,12 @@ export default function gruntSessionExtension(pi: PiRuntime, nativePi?: PiToolsB
     if (!hooks.state.baseline) await hooks.state.beginPrompt(ctx.cwd);
     return { systemPrompt: event.systemPrompt + '\n\n' + await hooks.state.state(ctx.cwd) };
   });
+
+  // Extension-triggered runs may begin without a before_agent_start event.
+  pi.on('agent_start', (_event, ctx) => {
+    if (ctx.model?.provider === 'grunt') turnId ??= randomUUID();
+  });
+  pi.on('agent_settled', () => resetTurn());
 
   pi.on('session_before_compact', async (event, ctx) => {
     if (ctx?.model?.provider !== 'grunt') return;
@@ -531,19 +594,22 @@ export default function gruntSessionExtension(pi: PiRuntime, nativePi?: PiToolsB
     if (typeof sessionId === 'string' && sessionId.trim()) {
       event.headers['X-Grunt-Session-Id'] = sessionId.trim();
     }
+    if (turnId && resolveGruntBaseUrl(ctx)) event.headers['X-Grunt-Turn-Id'] = turnId;
   });
 
   pi.on('agent_end', async (event, ctx) => {
     activeCtx = ctx;
     const last = event.messages.at(-1);
-    if (last?.role === 'assistant' && last.provider === 'grunt' && last.stopReason === 'error' && hasAssistantOutput(last)) {
+    const completedError = last && completedRouteErrors.get(last);
+    if (last) completedRouteErrors.delete(last);
+    if (last?.role === 'assistant' && last.provider === 'grunt' && last.stopReason === 'error'
+      && (replayBlocked() || hasAssistantOutput(last) || completedError === 'terminal')) {
       lastWrapperError = undefined;
-      if (resumeSteer) ctx.abort?.();
       return;
     }
     const error = last?.role === 'assistant' && last.provider === 'grunt' && last.stopReason === 'error'
-      ? gruntRouteError(last.errorMessage) : null;
-    if (!error) {
+      ? completedError ?? classifyGruntRouteError(last.errorMessage) : null;
+    if (!error || error === 'terminal') {
       lastWrapperError = undefined;
       resumeBackoffMs = RESUME_BACKOFF_BASE_MS;
       const sessionId = ctx.sessionManager?.getSessionId?.();
@@ -577,8 +643,6 @@ export default function gruntSessionExtension(pi: PiRuntime, nativePi?: PiToolsB
     if (!resumeSteer || !pi.sendUserMessage
       || !await resumePiTurn(pi, ctx, event.messages, error, resumeBackoffMs)) return;
     resumeBackoffMs = Math.min(resumeBackoffMs * 3, RESUME_BACKOFF_MAX_MS);
-    // Deliver the follow-up before the next request, including when Pi retries
-    // the failed request automatically based on the provider's error text.
     pi.sendUserMessage('Providers are back. Continue where you left off.', { deliverAs: 'steer' });
   });
 

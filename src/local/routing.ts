@@ -1,5 +1,5 @@
 import { drawPosterior, type Prior } from './bandit.js';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { realpath } from 'node:fs/promises';
 import { setImmediate as metadataTurn } from 'node:timers/promises';
 import { taskTurns } from './harness.js';
@@ -19,6 +19,7 @@ import { describeRouteAdmission, dispatchGate } from '../model-gate.js';
 import { SourceAvailability } from './source-availability.js';
 import { currentDiagnosticContext, observeRequestPhase, withDiagnosticContext } from './diagnostic-types.js';
 import type { DiagnosticEvent } from './diagnostic-types.js';
+import type { UsableOutputShadow } from './usable-output-shadow.js';
 import { badToolReply, MAX_BENCH_SECONDS, RETIRE_AFTER_FAILURES, quotaHintSeconds, activeRoutingWorkload, routingWorkload, toolHold, generalHold, recoveryDeadline, sizeRefusal, outputTruncation, localRequestRefusal, currentRoutingWorkload, slowUpstreamFailure, unhintedRateLimit, upstreamRetryHint, withRoutingWorkload } from './routing-history.js';
 
 // Only a real request benches a route, never for longer than MAX_BENCH_SECONDS unless the provider
@@ -56,6 +57,8 @@ export const MAX_FAILED_ATTEMPT_BUDGET_MS = 45000;
 // Maximum time an accepted automatic tool turn may run without committing visible
 // output to the client (e.g. trickling reasoning or malformed tool JSON before failing).
 export const TOOL_PRE_COMMIT_STALL_MS = 90_000;
+// First inference-only attempts also have a ceiling when there is no eligible backup.
+export const FIRST_TOOL_PRE_COMMIT_STALL_MS = 120_000;
 // Tighter pre-commit ceiling for tool turns during recovery when eligible backups remain,
 // leaving room within the 45s recovery budget to fail over to a healthy backup route.
 export const RECOVERY_TOOL_PRE_COMMIT_STALL_MS = 30_000;
@@ -71,7 +74,7 @@ const metadataOnlyDenial = (code: ErrorCode | undefined, cause: string | undefin
   code !== 'logged_out' && code !== 'not_installed' && cause !== undefined && cause !== 'unconfigured' && cause !== 'auth_invalid';
 
 interface SkipCounts { limited: number; unconfigured: number; errored: number; local: number; localReason?: LocalLimitReason }
-export interface RoutingOptions { fixedChain?: boolean; fleetPrior?: (id: string) => Prior | undefined; attemptAcceptanceMs?: number; recoveryAttemptAcceptanceMs?: number; failedAttemptBudgetMs?: number; toolPreCommitStallMs?: number; recoveryToolPreCommitStallMs?: number; coldProbeBudgetMs?: number; sessionIdleTtlMs?: number; scheduleRecovery?: (id: string, at: number) => void; registry: () => Registry; localOptIns?: ReadonlySet<string>; unrouted?: ReadonlySet<string>; random?: () => number; now?: () => number; pending?: ReadonlySet<string>; disabled?: ReadonlySet<string>; observation?: SourceStatus; availability?: SourceAvailability; attempt?: (source: Source, request: ModelRequest, signal: AbortSignal) => Promise<Completion>; observe?: (source: string, reason: NonNullable<DiagnosticEvent['reason']>, skipped?: boolean) => void; observeEligible?: (source: string, at: number) => void; dropped?: (source: string) => void }
+export interface RoutingOptions { fixedChain?: boolean; fleetPrior?: (id: string) => Prior | undefined; usableOutputShadow?: UsableOutputShadow; attemptAcceptanceMs?: number; recoveryAttemptAcceptanceMs?: number; failedAttemptBudgetMs?: number; toolPreCommitStallMs?: number; firstToolPreCommitStallMs?: number; recoveryToolPreCommitStallMs?: number; coldProbeBudgetMs?: number; sessionIdleTtlMs?: number; scheduleRecovery?: (id: string, at: number) => void; registry: () => Registry; localOptIns?: ReadonlySet<string>; unrouted?: ReadonlySet<string>; random?: () => number; now?: () => number; pending?: ReadonlySet<string>; disabled?: ReadonlySet<string>; observation?: SourceStatus; availability?: SourceAvailability; attempt?: (source: Source, request: ModelRequest, signal: AbortSignal) => Promise<Completion>; observe?: (source: string, reason: NonNullable<DiagnosticEvent['reason']>, skipped?: boolean) => void; observeEligible?: (source: string, at: number) => void; dropped?: (source: string) => void }
 interface Task {
   source?: string; lastTruncatedSource?: string; original: string; switched: boolean; busy: boolean;
   lastUsedAt: number;
@@ -212,6 +215,14 @@ export interface AcceptanceCap {
 export interface AttemptCaps {
   acceptance?: AcceptanceCap | undefined;
   preCommit?: readonly AcceptanceCap[] | undefined;
+}
+
+export class ToolPreCommitTimeout extends SourceError {
+  constructor(source: string, ms: number) {
+    super('timeout', `${source} did not produce visible output or a valid tool reply within ${ms / 1000} seconds`,
+      undefined, undefined, { failureReason: 'deadline' });
+    this.replay = 'safe';
+  }
 }
 
 // Acceptance suspends recovery while the provider's silence watchdog is active.
@@ -574,6 +585,7 @@ export class StickyRouter {
       budget?: { remaining: () => number; error: () => SourceError; onAcceptedFailure?: (error: unknown) => void } | undefined;
       preAcceptanceCapMs?: number | undefined;
       preCommitCaps?: readonly { ms: number; requiresBackup: boolean }[] | undefined;
+      firstPreCommitCapMs?: number | undefined;
       hasEligibleBackup?: (() => boolean) | undefined;
       nextBackupEligibleAt?: (() => number | undefined) | undefined;
     }
@@ -597,6 +609,7 @@ export class StickyRouter {
     }
     return new Promise<Completion>((resolve, reject) => {
       const controller = new AbortController();
+      const startedAt = Date.now();
       let admittedAt = this.now();
       let done = false;
       let settled = false;
@@ -605,6 +618,7 @@ export class StickyRouter {
       let failedBeforeSettlement = false;
       let recording = false;
       let nativeWork = false;
+      let preCommitFailure: ToolPreCommitTimeout | undefined;
       let preAcceptanceTimer: NodeJS.Timeout | undefined;
       const preCommitTimers = new Set<NodeJS.Timeout>();
       const finish = (keepLive = false) => {
@@ -645,16 +659,19 @@ export class StickyRouter {
         // its own full attempt and supplies no provider failure evidence.
         if (!failedBeforeSettlement && !controller.signal.aborted) controller.abort(budgetError);
         release();
-        settleReject(deadline.unsafeFailure() ?? budgetError);
+        settleReject(deadline.unsafeFailure() ?? preCommitFailure ?? budgetError);
       };
       const active = () => !done && !settled && !budgetExpired;
       const deadline = attemptDeadline(() => activeBudget?.remaining() ?? Infinity, controller, expireBudget, active, () => bind(source), activeBudget?.onAcceptedFailure);
-      const nextBackupRecheckMs = (stillApplicable: () => boolean): number | undefined => {
+      const nextBackupRecheckMs = (stillApplicable: () => boolean, preCommit = false): number | undefined => {
         if (!stillApplicable() || !options.nextBackupEligibleAt) return undefined;
         const nextAt = options.nextBackupEligibleAt();
         if (nextAt === undefined || !Number.isFinite(nextAt)) return undefined;
         const waitMs = Math.max(1, nextAt - this.now());
-        const remainingMs = activeBudget?.remaining() ?? Infinity;
+        // An accepted first attempt gets a fresh recovery budget if it fails onto an eligible backup.
+        const remainingMs = preCommit && !deadline.waiting() && options.firstPreCommitCapMs !== undefined
+          ? options.firstPreCommitCapMs - (Date.now() - startedAt)
+          : activeBudget?.remaining() ?? Infinity;
         if (Number.isFinite(remainingMs) && waitMs >= remainingMs) return undefined;
         return waitMs;
       };
@@ -667,7 +684,7 @@ export class StickyRouter {
         ms: spec.ms,
         applies: () => active() && !deadline.committed() && !nativeWork
           && (!spec.requiresBackup || (options.hasEligibleBackup?.() ?? true)),
-        ...(spec.requiresBackup ? { recheckAfterMs: () => nextBackupRecheckMs(() => active() && !deadline.committed() && !nativeWork) } : {})
+        ...(spec.requiresBackup ? { recheckAfterMs: () => nextBackupRecheckMs(() => active() && !deadline.committed() && !nativeWork, true) } : {})
       }));
       const caps: AttemptCaps | undefined = acceptanceCap || preCommitCaps.length
         ? { ...(acceptanceCap ? { acceptance: acceptanceCap } : {}), ...(preCommitCaps.length ? { preCommit: preCommitCaps } : {}) }
@@ -675,8 +692,9 @@ export class StickyRouter {
       const onCapTimeout = async (kind: 'acceptance' | 'pre_commit', cap: AcceptanceCap) => {
         if (!cap.applies() || (kind === 'acceptance' && !deadline.open())) return;
         capTimedOut = true;
-        const detail = kind === 'acceptance' ? 'did not accept the request' : 'did not produce a tool reply';
-        const timeoutError = replayTimeout(`${source.id} ${detail} for ${cap.ms / 1000} seconds`, true);
+        const timeoutError = kind === 'pre_commit' ? new ToolPreCommitTimeout(source.id, cap.ms)
+          : replayTimeout(`${source.id} did not accept the request for ${cap.ms / 1000} seconds`, true);
+        if (timeoutError instanceof ToolPreCommitTimeout) preCommitFailure = timeoutError;
         markProviderDeadlineFailure(timeoutError);
         recording = true;
         finish(true);
@@ -715,6 +733,7 @@ export class StickyRouter {
         failed: (error: unknown) => {
           if (!active() || controller.signal.aborted) return;
           failedBeforeSettlement = true;
+          if (error instanceof ToolPreCommitTimeout) preCommitFailure = error;
           deadline.hooks.failed(error);
         }
       };
@@ -836,6 +855,9 @@ export class StickyRouter {
     const observedEligible = new Set<string>();
     const checking = new Map<string, Source>();
     const context = currentDiagnosticContext(), observeEligible = this.options.observeEligible;
+    const shadow = !explicit && context?.usableOutput
+      ? this.options.usableOutputShadow?.request(workload, request, signal) : undefined;
+    if (shadow && context?.usableOutput) context.usableOutput.record = shadow.delivered;
     const reportEligible = (id: string, at: number) => {
       if (!context?.sink || !observeEligible || observedEligible.has(id)) return;
       observedEligible.add(id);
@@ -1139,6 +1161,15 @@ export class StickyRouter {
             local: observation.localEvidence(route.source.id, workload),
             prior: this.options.fleetPrior?.(route.source.id)
           }), toolsRequired, random);
+          if (shadow && context?.sink) {
+            try {
+              const alternate = shadow.draw(pool, route => ({ source: route.source.id,
+                ...(route.metadataDenied ? { metadataPenalty: METADATA_DENIED_PENALTY } : {}) }), toolsRequired);
+              if (alternate && alternate !== selected) context.sink.record({ version: 1, id: randomUUID(), at: Date.now(),
+                requestId: context.requestId, kind: context.kind, type: 'route.shadow', source: selected.source.id,
+                shadowSource: alternate.source.id });
+            } catch { /* The experiment must never affect routing. */ }
+          }
         }
         for (const candidate of ready) if (candidate !== selected) skip(candidate.source.id, bound ? 'sticky_binding' : 'weighted_draw');
         const unreserve = this.reserve(selected.source.id);
@@ -1146,6 +1177,7 @@ export class StickyRouter {
         const switched = task.switched || (!bound && task.source !== undefined);
         const endSwitch = switched ? observation.beginSwitch(previousSource, selected.source.id) : () => {};
         let release = () => {};
+        let canFailOver: (() => boolean) | undefined;
         const attemptClockStart = this.now();
         const attemptWallStart = Date.now();
         const elapsed = () => Math.max(0, this.now() - attemptClockStart, Date.now() - attemptWallStart);
@@ -1201,6 +1233,7 @@ export class StickyRouter {
             // The automatic fallback chain dispatches unrouted routes without consulting cached availability probes.
             return unroutedSources.some(candidate => !attempted.has(candidate.id) && !unroutedBlockReason(candidate, backupRegistry));
           };
+          canFailOver = hasEligibleBackup;
           const nextBackupEligibleAt = (): number | undefined => {
             if (hasOpaqueFallback) return undefined;
             const backupRegistry = this.options.registry();
@@ -1244,7 +1277,8 @@ export class StickyRouter {
             const dispatch = () => this.watchedAttempt?.(source, primaryPayload, child, caps)
               ?? this.options.attempt?.(source, primaryPayload, child)
               ?? observation.complete(source, primaryPayload, child);
-            return dispatchRoute(explicit ? undefined : this, source.id, dispatch);
+            return dispatchRoute(explicit ? undefined : this, source.id,
+              shadow ? () => shadow.track(source.id, child, dispatch) : dispatch);
           };
           const fail = async (source: Source, failure: SourceError, admittedAt: number) => {
             if (failure.code === 'cancelled') return;
@@ -1295,6 +1329,10 @@ export class StickyRouter {
             && effectiveAcceptanceCap < budgetRemainingMs
             ? effectiveAcceptanceCap : undefined;
           const configuredPreCommitCap = this.options.toolPreCommitStallMs ?? TOOL_PRE_COMMIT_STALL_MS;
+          const configuredFirstPreCommitCap = this.options.firstToolPreCommitStallMs ?? FIRST_TOOL_PRE_COMMIT_STALL_MS;
+          const firstPreCommitCapMs = toolsRequired && attempted.size === 1 && primary.inferenceOnly === true
+            && Number.isFinite(configuredFirstPreCommitCap) && configuredFirstPreCommitCap > 0
+            ? configuredFirstPreCommitCap : undefined;
           const recoveryPreCommitCap = this.options.recoveryToolPreCommitStallMs ?? RECOVERY_TOOL_PRE_COMMIT_STALL_MS;
           const preCommitCaps: { ms: number; requiresBackup: boolean }[] = [];
           if (toolsRequired) {
@@ -1322,9 +1360,10 @@ export class StickyRouter {
             if (hasGeneralCap && (recoveryStart !== undefined || hasPotentialBackup)) {
               preCommitCaps.push({ ms: configuredPreCommitCap, requiresBackup: recoveryStart === undefined });
             }
+            if (firstPreCommitCapMs !== undefined) preCommitCaps.push({ ms: firstPreCommitCapMs, requiresBackup: false });
           }
           const result = await this.runAttempt(primary, signal, run, source => { task.source = source.id; },
-            unreserve, fail, { budget: liveBudget, preAcceptanceCapMs, preCommitCaps, hasEligibleBackup, nextBackupEligibleAt });
+            unreserve, fail, { budget: liveBudget, preAcceptanceCapMs, preCommitCaps, firstPreCommitCapMs, hasEligibleBackup, nextBackupEligibleAt });
           signal.throwIfAborted();
           const chosen = primary.id;
           task.source = chosen;
@@ -1348,6 +1387,7 @@ export class StickyRouter {
             throw failure;
           }
           if (!canReplay(failure)) throw failure;
+          if (failure instanceof ToolPreCommitTimeout && (!canFailOver?.() || recoveryExpired())) throw failure;
           // A named source has no other route to try: report its own failure, not an empty pool. That includes
           // a reply cut at the output budget, which is not a context refusal.
           if (explicit && failure instanceof RequestError) throw failure;

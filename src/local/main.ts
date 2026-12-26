@@ -29,7 +29,7 @@ import { withVerifiedCredentialCapture } from './attempt-context.js';
 import { activeProviderCredential } from './provider-grant.js';
 import { isDeadGrant } from './dead-key.js';
 import { DiagnosticsStore } from './diagnostics.js';
-import { installedRuntimeVersion } from './runtime-version.js';
+import { installedRuntimeBuild, installedRuntimeVersion } from './runtime-version.js';
 import { createRuntimeRoutingHistory } from './runtime-routing.js';
 import { configure } from './source-factory.js';
 
@@ -73,7 +73,9 @@ export function start(env = process.env) {
   const sources = configure(env, () => registry, () => anonymousKilo, id => signals.prior(id));
   let diagnostics: DiagnosticsStore | undefined;
   const runtimeVersion = installedRuntimeVersion();
-  const diagnosticReady = DiagnosticsStore.open({ directory, ...(runtimeVersion ? { runtimeVersion } : {}) }).then(store => { diagnostics = store; sources.setDiagnostics(store); });
+  const runtimeBuild = installedRuntimeBuild(), routingPolicy = sources.routingPolicy();
+  const diagnosticReady = DiagnosticsStore.open({ directory, routingPolicy, ...(runtimeVersion ? { runtimeVersion } : {}),
+    ...(runtimeBuild ? { runtimeBuild } : {}) }).then(store => { diagnostics = store; sources.setDiagnostics(store); });
   const routingHistory = createRuntimeRoutingHistory(sources, { directory, notify: console.error });
   // Upload only aggregate observations for listed routes.
   const telemetry = new PostHogTelemetry({ directory, env,
@@ -283,7 +285,7 @@ export function start(env = process.env) {
     .filter(name => gruntEnv(name, env) !== undefined);
   if (env.GRUNT_REGISTRY_URL) redactedSettings.push('REGISTRY_URL');
   const app = createLocalApp(sources, { port, log: cwd => console.error(`grunt working directory: ${cwd}`),
-    observation: () => ({ version: runtimeVersion, startedAt, port, readiness, config: {
+    observation: () => ({ version: runtimeVersion, build: runtimeBuild, routingPolicy, startedAt, port, readiness, config: {
       telemetry: telemetry.enabled, backgroundAccountAcquisition: acquireAccounts,
       registry: env.GRUNT_REGISTRY_URL ? 'custom' : 'bundled_and_public', redactedSettings
     } }) });

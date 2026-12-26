@@ -7,7 +7,7 @@ export interface PiUiContext {
 }
 export interface PiSessionContext {
   cwd: string;
-  model?: { provider: string; id?: string; api?: string; baseUrl?: string; input?: string[] };
+  model?: { provider: string; id?: string; api?: string; baseUrl?: string; input?: string[]; contextWindow?: number; maxTokens?: number };
   sessionManager?: {
     getBranch?: Extract<ConstructorParameters<typeof PiReceipts>[0], () => unknown>;
     getEntries?: () => RuntimeEntry[];
@@ -21,7 +21,6 @@ export interface PiSessionContext {
   };
   ui?: PiUiContext;
   signal?: AbortSignal;
-  abort?: () => void;
   hasPendingMessages?: () => boolean;
   getContextUsage?: () => { tokens?: number } | undefined;
 }
@@ -67,6 +66,9 @@ export type PiStreamSimpleFn = (
   options?: PiStreamOptions
 ) => PiAssistantMessageEventStream;
 export interface PiAiModule {
+  isContextOverflow?: (message: PiAgentMessage, contextWindow?: number) => boolean;
+  isRecoverableLength?: (message: PiAgentMessage, maxTokens: number) => boolean;
+  isRetryableAssistantError?: (message: PiAgentMessage) => boolean;
   createAssistantMessageEventStream?: () => PiAssistantMessageEventStream;
   getApiProvider?: (api: string) => { streamSimple?: PiStreamSimpleFn } | undefined;
   openAICompletionsApi?: () => { streamSimple?: PiStreamSimpleFn } | undefined;

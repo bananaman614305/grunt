@@ -205,6 +205,34 @@ class PassiveCollectorTests(unittest.TestCase):
         row = self.result()['hourly'][0]
         self.assertEqual((row['provider'], row['stage'], row['errorCode']), ('other', 'none', 'none'))
 
+    def test_aggregates_output_and_shadow_events_through_the_existing_projection(self):
+        build = 'd' * 64
+        turn = str(uuid.uuid4())
+        private_text = 'private-stream-text-and-tool-arguments'
+        self.add(1, type='request.first_text', durationMs=15.5, runtimeVersion='0.10.89',
+                 outputDelivery='sse', turnId=turn, runtimeBuild=build, text=private_text, outputTokens=300)
+        self.add(2, type='request.first_tool', durationMs=25, runtimeVersion='0.10.89',
+                 outputDelivery='json', arguments=private_text, inputTokens=500)
+        self.add(3, type='route.shadow', durationMs=None, runtimeVersion='0.10.89',
+                 shadowSource='kilo', routingPolicy='cost-shadow-v1')
+        self.add(4, type='request.output', durationMs=50, runtimeVersion='0.9.6')
+
+        self.assertEqual(self.run_tick()['processedEvents'], 4)
+        report = self.result()
+        self.assertEqual(report['version'], 1)
+        rows = {row['type']: row for row in report['hourly']}
+        self.assertEqual((rows['request.first_text']['durationSumMs'], rows['request.first_tool']['durationSumMs']), (15.5, 25))
+        self.assertEqual(rows['route.shadow']['durationCount'], 0)
+        self.assertEqual(rows['request.output']['runtimeVersion'], '0.9.6')
+        for event_type in ('request.first_text', 'request.first_tool', 'route.shadow'):
+            row = rows[event_type]
+            self.assertEqual((row['runtimeVersion'], row['provider'], row['events']), ('0.10.89', 'runcrate', 1))
+            for field in ('shadowSource', 'turnId', 'runtimeBuild', 'outputDelivery', 'routingPolicy'):
+                self.assertNotIn(field, row)
+        archive = (self.state / 'efficiency.sqlite').read_bytes()
+        for value in (turn, build, private_text):
+            self.assertNotIn(value.encode(), archive)
+
     def test_duration_histograms_tokens_and_unknown_counts(self):
         self.add(1, type='attempt.finish', durationMs=5, inputTokens=12, outputTokens=8)
         self.add(2, type='attempt.finish', durationMs=6)

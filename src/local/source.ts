@@ -16,7 +16,7 @@ import { currentRoutingWorkload, localRequestRefusal, outputTruncation, quotaHin
 import { SourceAvailability } from './source-availability.js';
 import { NO_CREDIT_REASON, classifySourceError, parkedAccountError } from './provider-error.js';
 import { textOnlyImageHistory } from './image-input.js';
-import { StickyRouter, chainFailure, sourceBlock, requestLimitCheck, dispatchRoute, failureSkip, inputRefusalError, gateSkip, multiTurnHistoryUnsupported } from './routing.js';
+import { StickyRouter, ToolPreCommitTimeout, chainFailure, sourceBlock, requestLimitCheck, dispatchRoute, failureSkip, inputRefusalError, gateSkip, multiTurnHistoryUnsupported } from './routing.js';
 import type { AcceptanceCap, AttemptCaps, RoutingOptions } from './routing.js';
 import { inputLimitModel, SourceStatus } from './source-status.js';
 import type { ObservationGuard, PoolSnapshot } from './source-status.js';
@@ -213,12 +213,9 @@ export class Sources {
       if (finished && !nativeWork) return;
       finished = true;
       if (caller.aborted) { triggerCutoff(caller.reason); return; }
-      const detail = kind === 'acceptance'
-        ? 'did not accept the request'
-        : kind === 'pre_commit'
-          ? 'did not produce a tool reply'
-          : 'was silent';
-      const error = replayTimeout(`${source.id} ${detail} for ${ms / 1000} seconds`, !nativeWork);
+      const detail = kind === 'acceptance' ? 'did not accept the request' : 'was silent';
+      const error = kind === 'pre_commit' ? new ToolPreCommitTimeout(source.id, ms)
+        : replayTimeout(`${source.id} ${detail} for ${ms / 1000} seconds`, !nativeWork);
       markProviderDeadlineFailure(error);
       deadline.abort(error);
       triggerCutoff(error);
@@ -388,6 +385,7 @@ export class Sources {
   flushRoutingHistory() { return this.observation.flushRoutingHistory(); }
   auditAdapters() { return this.registeredRouter?.auditAdapters() ?? []; }
   diagnosticStore() { return this.diagnostics; }
+  routingPolicy(): 'baseline' | 'cost-shadow-v1' { return this.routing?.usableOutputShadow ? 'cost-shadow-v1' : 'baseline'; }
   observationConfig() {
     const timing = this.timing ?? PROVIDER_TIMING;
     return {
@@ -704,6 +702,9 @@ export class Sources {
     const parent = currentDiagnosticContext();
     const actor = parent?.actor ? { actor: parent.actor } : {};
     const context: DiagnosticContext = { ...actor, requestId: parent?.requestId ?? randomUUID(), kind: this.verifying.has(request.model) ? 'setup' : parent?.kind ?? 'user', ...(this.diagnostics ? { sink: this.diagnostics } : {}) };
+    if (this.routing?.usableOutputShadow && parent?.requestRecorded && parent.actor === 'client' && context.kind === 'user') {
+      context.usableOutput = parent.usableOutput = {};
+    }
     const run = () => activeRequestScope.run(Symbol('request'), () => withDiagnosticContext(context, async () => {
       const skipped = new Map<string, RouteSkip>();
       const started = Date.now(), startedMono = performance.now(), base = { version: 1 as const, requestId: context.requestId, kind: context.kind };

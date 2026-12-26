@@ -14,6 +14,8 @@ import {
   detailTypes,
   diagnosticIdentifier,
   diagnosticOutcomes,
+  diagnosticRoutingPolicies,
+  diagnosticRuntimeBuild,
   diagnosticRuntimeVersion,
   diagnosticUuid,
   emptyDiagnosticUsageCounters,
@@ -178,12 +180,16 @@ export class DiagnosticsStore {
   // Keep the earliest committed events until the finish drains, even if
   // SQLite prunes them before a later batch reveals the request is an incident.
   private inFlight = new Map<string, DiagnosticEvent[]>();
-  private constructor(private db: Client | undefined, private options: { maxEvents: number; maxAgeMs: number; now: () => number; runtimeVersion?: string }, private streamId: string | null = null, private writerKey?: string) {
+  private constructor(private db: Client | undefined, private options: { maxEvents: number; maxAgeMs: number; now: () => number; runtimeVersion?: string; runtimeBuild?: string; routingPolicy?: DiagnosticEvent['routingPolicy'] }, private streamId: string | null = null, private writerKey?: string) {
     if (!db) this.error = 'storage_unavailable';
   }
-  static async open(options: { directory: string; maxEvents?: number; maxAgeMs?: number; now?: () => number; runtimeVersion?: string }) {
+  static async open(options: { directory: string; maxEvents?: number; maxAgeMs?: number; now?: () => number; runtimeVersion?: string; runtimeBuild?: string; routingPolicy?: DiagnosticEvent['routingPolicy'] }) {
     if (options.runtimeVersion !== undefined && !runtimeVersion.test(options.runtimeVersion)) throw new Error('Invalid runtime version');
-    const limits = { maxEvents: Math.min(100000, Math.max(0, Math.floor(options.maxEvents ?? 50000))), maxAgeMs: Math.min(90 * 86400000, Math.max(60000, options.maxAgeMs ?? 30 * 86400000)), now: options.now ?? Date.now, ...(options.runtimeVersion ? { runtimeVersion: options.runtimeVersion } : {}) };
+    if (options.runtimeBuild !== undefined && !diagnosticRuntimeBuild.test(options.runtimeBuild)) throw new Error('Invalid runtime build');
+    if (options.routingPolicy !== undefined && !member(diagnosticRoutingPolicies, options.routingPolicy)) throw new Error('Invalid routing policy');
+    const limits = { maxEvents: Math.min(100000, Math.max(0, Math.floor(options.maxEvents ?? 50000))), maxAgeMs: Math.min(90 * 86400000, Math.max(60000, options.maxAgeMs ?? 30 * 86400000)), now: options.now ?? Date.now,
+      ...(options.runtimeVersion ? { runtimeVersion: options.runtimeVersion } : {}), ...(options.runtimeBuild ? { runtimeBuild: options.runtimeBuild } : {}),
+      ...(options.routingPolicy ? { routingPolicy: options.routingPolicy } : {}) };
     let db: Client | undefined;
     try {
       await ensurePrivateDirectory(options.directory, { create: true, canonical: true, message: 'private_storage_required' });
@@ -235,8 +241,9 @@ export class DiagnosticsStore {
     // inherit it; unrelated asynchronous writes keep their own attribution.
     const actor = current?.requestId === input.requestId && current.actor !== undefined
       ? { actor: current.actor, workerId: current.actor === 'worker' ? current.workerId : undefined } : {};
-    // Version identifies this trusted runtime, never a model-supplied event field.
-    const event = sanitizeDiagnosticEvent({ ...input, ...actor, runtimeVersion: this.options.runtimeVersion });
+    // Identity comes from trusted daemon configuration.
+    const { runtimeVersion, runtimeBuild, routingPolicy } = this.options;
+    const event = sanitizeDiagnosticEvent({ ...input, ...actor, runtimeVersion, runtimeBuild, routingPolicy });
     if (!event || this.closed) { this.recordDropped(); return; }
     if (event.type === 'attempt.finish' && event.attemptId && event.outcome === 'passed') {
       const key = `${event.requestId}:${event.attemptId}`;
@@ -461,8 +468,9 @@ export class DiagnosticsStore {
             for (const event of batch) {
               if (event.type === 'release.marker' && event.runtimeVersion) {
                 const previous = (await tx.execute("SELECT value FROM diagnostic_metric_meta WHERE key='runtime_version'")).rows[0]?.value;
-                if (previous === event.runtimeVersion) continue;
-                await tx.execute({ sql: "INSERT INTO diagnostic_metric_meta(key,value) VALUES('runtime_version',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", args: [event.runtimeVersion] });
+                const fingerprint = event.runtimeBuild || event.routingPolicy ? `${event.runtimeVersion}/${event.runtimeBuild ?? ''}/${event.routingPolicy ?? ''}` : event.runtimeVersion;
+                if (previous === fingerprint) continue;
+                await tx.execute({ sql: "INSERT INTO diagnostic_metric_meta(key,value) VALUES('runtime_version',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", args: [fingerprint] });
               }
               accepted.push(event);
             }
@@ -508,6 +516,8 @@ export class DiagnosticsStore {
                     ...(parsed.actor ? { actor: parsed.actor } : {}),
                     ...(parsed.workerId ? { workerId: parsed.workerId } : {}),
                     ...(parsed.runtimeVersion ? { runtimeVersion: parsed.runtimeVersion } : {}),
+                    ...(parsed.runtimeBuild ? { runtimeBuild: parsed.runtimeBuild } : {}),
+                    ...(parsed.routingPolicy ? { routingPolicy: parsed.routingPolicy } : {}),
                     ...(parsed.source ? { source: parsed.source } : {}),
                     ...(parsed.model ? { model: parsed.model } : {}),
                     outcome: 'passed',

@@ -1,6 +1,6 @@
 {
   "name": "usegrunt",
-  "version": "0.10.89",
+  "version": "0.10.90",
   "type": "module",
   "engines": {
     "node": ">=22"
@@ -16,6 +16,7 @@
     "test": "vitest run",
     "eval": "node src/eval/run.mjs",
     "benchmark:efficiency": "tsx src/local/efficiency-benchmark.ts",
+    "benchmark:routing": "node scripts/run-production-routing-benchmark.mjs",
     "benchmark:workload": "tsx src/local/workload-benchmark.ts",
     "benchmark:metadata": "tsx scripts/metadata-benchmark.ts",
     "lint": "eslint src && tsc --noEmit",

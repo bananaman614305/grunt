@@ -18,7 +18,8 @@ ACTORS = {'client', 'worker'}
 TYPES = {
     'request.start', 'request.finish', 'attempt.start', 'attempt.finish', 'attempt.usage',
     'route.selection', 'route.skip', 'transport.finish', 'work.start', 'work.finish', 'release.marker',
-    'request.output', 'attempt.failure', 'route.eligible', 'account.available',
+    'request.output', 'request.first_text', 'request.first_tool', 'attempt.failure',
+    'route.eligible', 'route.shadow', 'account.available',
     'request.input', 'request.phase', 'attempt.progress', 'attempt.queue', 'attempt.dequeue', 'attempt.dispatch',
 }
 OUTCOMES = {'passed', 'failed', 'cancelled', 'skipped'}

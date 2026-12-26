@@ -14,6 +14,8 @@ export function observationLimit(value: string | undefined) {
 
 export interface ObservationRuntime {
   version?: string | undefined;
+  build?: string | undefined;
+  routingPolicy?: DiagnosticEvent['routingPolicy'];
   startedAt: number;
   port: number;
   readiness?: 'starting' | 'ready' | 'failed';
@@ -65,6 +67,10 @@ function observeRequest(events: DiagnosticEvent[], at: number, live?: { position
   const finish = events[finishedIndex];
   if (finish) events = events.slice(0, finishedIndex + 1);
   const input = events.find(event => event.type === 'request.input');
+  const firstText = events.find(event => event.type === 'request.first_text');
+  const firstTool = events.find(event => event.type === 'request.first_tool');
+  const firstUsable = firstText && (firstText.durationMs ?? Infinity) <= (firstTool?.durationMs ?? Infinity) ? firstText : firstTool;
+  const lastFailure = events.findLast(event => event.type === 'attempt.finish' && event.outcome === 'failed');
   const decisions: { at: number; route: string; decision: 'eligible' | 'selected' | 'skipped'; reason: DiagnosticEvent['reason'] | null }[] = [];
   const attempts = new Map<string, DiagnosticEvent[]>();
   let selectedRoute: string | null = null;
@@ -124,12 +130,14 @@ function observeRequest(events: DiagnosticEvent[], at: number, live?: { position
       id, provider: start?.source ?? finish?.source ?? events.find(event => event.source)?.source ?? null,
       account: lastDispatch?.account ?? null, model: finish?.model ?? lastDispatch?.model ?? null,
       startedAt: start?.at ?? null, firstTokenAt, lastProgressAt: finish?.lastProgressAt ?? live?.progress.get(id) ?? firstTokenAt,
+      acceptedMs: finish?.acceptedMs ?? null, firstProviderProgressAt: firstTokenAt,
       endedAt: finish?.at ?? null, durationMs: finish?.durationMs ?? null,
       outcome: finish?.outcome ?? null, providerFinishReason: finish?.providerFinishReason ?? null,
       finishReason: finish?.finishReason ?? null, hadToolCalls: finish?.hadToolCalls ?? null,
       tokens: usage(finish), maxOutputTokens: lastDispatch?.maxOutputTokens ?? null, requestedMaxOutputTokens: start?.maxOutputTokens ?? null,
       responseBytes: finish?.responseBytes ?? null, errorCode: finish?.errorCode ?? null,
       errorText: finish ? errorText(finish, firstTokenAt) : null, failureReason: finish?.failureReason ?? failure?.failureReason ?? null,
+      providerFailureCause: finish?.providerFailureCause ?? null,
       httpStatus: finish?.httpStatus ?? failure?.httpStatus ?? null, retryAfterSeconds: finish?.retryAfterSeconds ?? null,
       replaySafe: failure?.replaySafe ?? null, dispatches,
       transport: events.filter(event => event.type === 'transport.finish').map(event => ({
@@ -158,13 +166,20 @@ function observeRequest(events: DiagnosticEvent[], at: number, live?: { position
   const winningAttempt = matchingWinners.length === 1 ? matchingWinners[0] : undefined;
   return {
     id: first.requestId, kind: first.kind, actor: start?.actor ?? first.actor ?? null,
-    caller: start?.caller ?? null, endpoint: start?.endpoint ?? null,
+    caller: start?.caller ?? null, endpoint: start?.endpoint ?? null, turnId: start?.turnId ?? null,
+    runtimeVersion: first.runtimeVersion ?? null, runtimeBuild: first.runtimeBuild ?? null, routingPolicy: first.routingPolicy ?? null,
     model: input?.model ?? start?.model ?? null, upstreamModel: finish?.model ?? null,
     selectedRoute: finish?.reason === 'local' ? 'local' : finish?.source ?? selectedRoute,
     startedAt: start?.at ?? null, endedAt: finish?.at ?? null, durationMs: finish?.durationMs ?? (start ? Math.max(0, (finish?.at ?? at) - start.at) : null),
     state, stateSince, stateDurationMs: stateSince === null ? null : Math.max(0, at - stateSince),
     queuePosition: activeAttemptId ? live?.positions.get(activeAttemptId) ?? null : null,
     outcome: finish?.outcome ?? null, httpStatus: finish?.httpStatus ?? null,
+    firstTextMs: firstText?.durationMs ?? null, firstToolMs: firstTool?.durationMs ?? null,
+    firstUsableOutputMs: firstUsable?.durationMs ?? null, outputDelivery: firstUsable?.outputDelivery ?? null,
+    usableOutputObserved: finish?.usableOutputObserved ?? (firstUsable ? true : null),
+    poolState: finish?.poolState ?? null,
+    lastAttemptFailure: lastFailure ? { errorCode: lastFailure.errorCode ?? null, failureReason: lastFailure.failureReason ?? null,
+      providerFailureCause: lastFailure.providerFailureCause ?? null } : null,
     errorCode: finish?.errorCode ?? null, errorText: finish ? errorText(finish) : null,
     promptBytes: input?.promptBytes ?? null, responseBytes: finish?.responseBytes ?? winningAttempt?.responseBytes ?? lastAttempt?.responseBytes ?? null,
     maxOutputTokens: input?.maxOutputTokens ?? null, tokens: finish?.inputTokens !== undefined || finish?.outputTokens !== undefined
@@ -200,7 +215,8 @@ export async function observeDaemon(sources: Sources, limit: number, runtime: Ob
     poolState: status.poolState ?? 'idle',
     ...(status.pool ? { pool: status.pool } : {}),
     daemon: {
-      version: runtime.version ?? null, uptimeMs: Math.max(0, at - runtime.startedAt), readiness: runtime.readiness ?? 'ready',
+      version: runtime.version ?? null, build: runtime.build ?? null, routingPolicy: runtime.routingPolicy ?? null,
+      uptimeMs: Math.max(0, at - runtime.startedAt), readiness: runtime.readiness ?? 'ready',
       config: { host: '127.0.0.1', port: runtime.port, ...runtime.config, ...sources.observationConfig() }
     },
     diagnostics: { historyAvailable: observation?.historyAvailable ?? false, health: observation?.health ?? null, losses: observation?.losses ?? null },
