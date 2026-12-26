@@ -205,6 +205,13 @@ class PassiveCollectorTests(unittest.TestCase):
         row = self.result()['hourly'][0]
         self.assertEqual((row['provider'], row['stage'], row['errorCode']), ('other', 'none', 'none'))
 
+    def test_task_contention_is_distinct_from_provider_quota(self):
+        for seq, code in enumerate(('task_busy', 'quota'), 1):
+            self.add(seq, outcome='failed', errorCode=code, failureReason='task_busy' if seq == 1 else None)
+        self.run_tick()
+        self.assertCountEqual([(row['errorCode'], row['failureReason']) for row in self.result()['hourly']],
+                              [('task_busy', 'task_busy'), ('quota', 'none')])
+
     def test_aggregates_output_and_shadow_events_through_the_existing_projection(self):
         build = 'd' * 64
         turn = str(uuid.uuid4())
@@ -289,6 +296,7 @@ class PassiveCollectorTests(unittest.TestCase):
             self.run_tick()
         self.state.unlink()
         self.state.mkdir(mode=0o755)
+        self.state.chmod(0o755)  # Ensure the fixture is nonprivate even under umask 077.
         with self.assertRaises(ValueError):
             self.run_tick()
 

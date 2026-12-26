@@ -46,6 +46,55 @@ it('learns a narrow soft preference from distinct rate limits and successes at w
   expect(capacity.weight('kilo', 'account:one', start + 16 * 60_000)).toBe(1);
 });
 
+it('predicts a bounded close-spacing window only after a success in the same scope', () => {
+  const capacity = observedPressure(undefined, 'account:one');
+  const at = start + 6050;
+  expect(capacity.deferUntil('kilo', 'account:one', at)).toBe(start + 6201);
+  expect(capacity.deferUntil('kilo', 'account:one', start + 6200)).toBe(start + 6201);
+  expect(capacity.deferUntil('kilo', 'account:one', start + 6201)).toBeUndefined();
+  expect(capacity.deferUntil('kilo', 'account:two', at)).toBeUndefined();
+  expect(capacity.deferUntil('numes', 'account:one', at)).toBeUndefined();
+  expect(capacity.deferUntil('kilo', 'account:one', at, { passed: 28, rateLimited: 2 })).toBeUndefined();
+  record(capacity, 'kilo', 6100, 'other', 'account:one');
+  expect(capacity.deferUntil('kilo', 'account:one', start + 6150)).toBeUndefined();
+});
+
+it('caps predictions at the transient window and never extends a 429 reset', () => {
+  const capacity = new AdaptiveCapacity();
+  for (const offset of [0, 150_000, 300_000]) {
+    record(capacity, 'kilo', offset, 'passed');
+    record(capacity, 'kilo', offset + 60_000, 'rate_limit', undefined, 1);
+  }
+  expect(capacity.deferUntil('kilo', undefined, start + 300_010)).toBe(start + 360_000);
+  expect(capacity.deferUntil('kilo', undefined, start + 360_000)).toBeUndefined();
+  expect(capacity.deferUntil('kilo', undefined, start + 360_010)).toBeUndefined();
+});
+
+it('ignores long resets, overlapping requests and unrelated errors between a success and a limit', () => {
+  for (const variant of ['long', 'overlap', 'error']) {
+    const capacity = new AdaptiveCapacity();
+    for (const offset of [0, 90_000]) {
+      record(capacity, 'kilo', offset, 'passed', undefined, undefined, variant === 'overlap' ? 150 : 10);
+      if (variant === 'error') record(capacity, 'kilo', offset + 50, 'other');
+      record(capacity, 'kilo', offset + 100, 'rate_limit', undefined, variant === 'long' ? 61 : 1);
+    }
+    record(capacity, 'kilo', 180_000, 'passed');
+    expect(capacity.deferUntil('kilo', undefined, start + 180_020)).toBeUndefined();
+  }
+});
+
+it('counts only recent completed successes and transient limits for the matching route and scope', () => {
+  const capacity = observedPressure(undefined, 'one');
+  record(capacity, 'kilo', 6010, 'other', 'one');
+  record(capacity, 'kilo', 6030, 'passed', 'one', undefined, 100);
+  expect(capacity.load('kilo', 'one', start + 6050)).toBe(5);
+  expect(capacity.load('kilo', 'one', start + 6050, true)).toBe(2);
+  expect(capacity.load('kilo', 'one', start + 66_000, true)).toBe(0);
+  expect(capacity.load('kilo', 'two', start + 6050)).toBe(0);
+  expect(capacity.load('numes', 'one', start + 6050)).toBe(0);
+  expect(capacity.load('kilo', 'one', start + 66_000)).toBe(1);
+});
+
 it('stays neutral for repeated responses in one episode and when close requests usually succeed', () => {
   const burst = new AdaptiveCapacity();
   record(burst, 'kilo', 0, 'passed');
@@ -54,11 +103,37 @@ it('stays neutral for repeated responses in one episode and when close requests 
   record(burst, 'kilo', 140, 'rate_limit', undefined, 1);
   record(burst, 'kilo', 3000, 'passed');
   record(burst, 'kilo', 6000, 'passed');
+  expect(burst.deferUntil('kilo', undefined, start + 6050)).toBeUndefined();
   expect(burst.weight('kilo', undefined, start + 6050)).toBe(1);
 
   const healthy = observedPressure();
   for (let index = 1; index <= 16; index++) record(healthy, 'kilo', 6000 + index * 100, 'passed');
+  expect(healthy.deferUntil('kilo', undefined, start + 7650)).toBeUndefined();
   expect(healthy.weight('kilo', undefined, start + 7650)).toBe(1);
+});
+
+it('learns from a cold start and periodically rechecks as previous limits leave the sample', () => {
+  // A preferred route handles the first request of each pair. A healthy peer
+  // can take the second if the predictor expects another 429.
+  const replay = (enabled: boolean) => {
+    const capacity = new AdaptiveCapacity();
+    let rateLimited = 0, redirected = 0, passed = 0;
+    for (let pair = 0; pair < 100; pair++) {
+      for (const delay of [0, 200]) {
+        const offset = pair * 3000 + delay;
+        if (enabled && capacity.deferUntil('kilo', undefined, start + offset)) {
+          redirected++;
+          continue;
+        }
+        record(capacity, 'kilo', offset, delay ? 'rate_limit' : 'passed');
+        if (delay) rateLimited++;
+        else passed++;
+      }
+    }
+    return { passed, rateLimited, redirected };
+  };
+  expect(replay(false)).toEqual({ passed: 100, rateLimited: 100, redirected: 0 });
+  expect(replay(true)).toEqual({ passed: 100, rateLimited: 4, redirected: 96 });
 });
 
 it('keeps bounded exploration in a paired offline replay of close failures and healthy spacing', () => {
@@ -82,8 +157,8 @@ it('keeps bounded exploration in a paired offline replay of close failures and h
 it.each([
   ['', '', 'baseline'],
   ['', '1', 'cost-shadow-v1'],
-  ['1', '', 'adaptive-capacity-v1'],
-  ['1', '1', 'adaptive-capacity-v1+cost-shadow-v1']
+  ['1', '', 'adaptive-capacity-v2'],
+  ['1', '1', 'adaptive-capacity-v2+cost-shadow-v1']
 ] as const)('reports adaptive=%j and shadow=%j as %j', async (adaptive, shadow, expected) => {
   const directory = await mkdtemp(join(tmpdir(), 'grunt-adaptive-capacity-'));
   const pool = configure({ GRUNT_SOURCES: 'kilo', GRUNT_CONFIG_DIR: directory,
@@ -189,6 +264,7 @@ it('learns spacing from actual inference dispatches through Sources', async () =
     [0, 10, 'passed'], [100, 110, 'rate_limit'], [3000, 3010, 'passed'], [3200, 3210, 'rate_limit'], [6000, 6010, 'passed']
   ]);
   expect(capacity.weight('kilo', undefined, start + 6050)).toBe(0.5);
+  expect(capacity.deferUntil('kilo', undefined, start + 6050)).toBe(start + 6201);
 });
 
 it('keeps a confirmed shared quota deadline as a distinct hard hold with the named-route policy', () => {

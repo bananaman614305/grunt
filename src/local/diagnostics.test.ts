@@ -611,6 +611,45 @@ it('keeps upstream HTTP failure distinct from final API failure and rejects meta
   expect((await value.summary()).requests).toMatchObject({ total: 1, failed: 1 });
 });
 
+it('distinguishes overlapping Claude tasks and missing directories from provider failures before dispatch', async () => {
+  const value = await store(), cwd = await directory();
+  let release!: () => void;
+  const pending = new Promise<void>(resolve => { release = resolve; });
+  const provider = source('kilo', async () => { await pending; return { text: 'answer' }; });
+  const registry = admitListed({ ...legacyKiloRegistry, adapters: legacyKiloRegistry.adapters.filter(a => a.id === provider.id) });
+  const sources = new Sources([provider], { registry: () => registry });
+  const recover = vi.fn();
+  sources.setRecovery(recover);
+  sources.setDiagnostics(value);
+  const app = createLocalApp(sources);
+  const post = (directory: string) => app.request('http://127.0.0.1:8788/v1/messages', {
+    method: 'POST', headers: { 'content-type': 'application/json', 'x-claude-code-session-id': 'SECRET_SESSION' },
+    body: JSON.stringify({ model: 'grunt', cwd: directory, messages: request.messages, stream: true })
+  });
+  const first = post(cwd);
+  try {
+    await vi.waitFor(() => expect(provider.complete).toHaveBeenCalledOnce());
+    const busy = await post(cwd);
+    expect(busy.status).toBe(429);
+    expect(busy.headers.get('Retry-After')).toBe('1');
+    expect(await busy.json()).toMatchObject({ error: { code: 'task_busy', retry: { retryable: true, reason: 'task_busy', retry_after_ms: 1000 } } });
+    const missing = await post(join(cwd, 'SECRET_MISSING'));
+    expect(missing.status).toBe(400);
+    expect(await missing.text()).not.toContain('SECRET');
+    for (const [response, failureReason] of [[busy, 'task_busy'], [missing, 'request_cwd']] as const) {
+      const events = (await value.trace(response.headers.get('X-Grunt-Request-Id')!)).events;
+      expect(events.some(row => row.type === 'attempt.start')).toBe(false);
+      expect(events.at(-1)).toMatchObject({ type: 'request.finish', failureReason });
+      expect(JSON.stringify(events)).not.toContain('SECRET');
+    }
+    expect(recover).not.toHaveBeenCalled();
+    expect(provider.complete).toHaveBeenCalledOnce();
+    release();
+    expect((await first).status).toBe(200);
+    expect((await post(cwd)).status).toBe(200);
+  } finally { release(); await first; await sources.close(); }
+});
+
 it.each(['local_pacing', 'local_busy'] as const)('records Grunt %s in the request log apart from provider quota', async failureReason => {
   const value = await store();
   const provider = source('paced', async () => { throw new SourceError('quota', 'local wait', 7, undefined, { failureReason }); });

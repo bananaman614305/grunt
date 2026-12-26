@@ -150,7 +150,9 @@ it('preserves an in-flight bound request and rejects an overlapping request for 
   f.slow.complete.mockImplementationOnce(() => new Promise(resolve => { finish = () => resolve({ text: 'finished' }); }));
   const pending = f.run(sessionReq);
   await vi.waitFor(() => expect(f.slow.complete).toHaveBeenCalledTimes(2));
-  await expect(f.run(sessionReq)).rejects.toMatchObject({ code: 'upstream' });
+  await expect(f.run(sessionReq)).rejects.toMatchObject({
+    code: 'task_busy', retryAfter: 1, diagnostics: { failureReason: 'task_busy' }
+  });
   expect(f.fast.complete).not.toHaveBeenCalled();
   finish();
   expect((await pending).text).toBe('finished');

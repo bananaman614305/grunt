@@ -3677,6 +3677,11 @@ it.each([
     expectedWarning: 'Route timed out after 45s; failing over to next Grunt route...'
   },
   {
+    name: '429 task_busy',
+    errorMessage: '429: {"error":{"type":"server_error","code":"task_busy","retry":{"retryable":true,"reason":"task_busy","retry_after_ms":1000}}}',
+    expectedWarning: 'Waiting for the previous request in this task to finish...'
+  },
+  {
     name: '429 pool_exhausted',
     errorMessage: '429: {"error":{"type":"pool_exhausted","code":"globally_exhausted","message":"All routes busy","retry":{"retryable":true,"reason":"pool_exhausted"}}}',
     expectedWarning: 'Grunt routes busy; waiting for next available route...'

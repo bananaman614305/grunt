@@ -1289,6 +1289,14 @@ already alters the prompt prefix. Request-time masks leave the
 recorded previews in the session transcript. Pi's built-in compaction
 continues to operate at its configured window.
 
+Set `GRUNT_PI_DEDUP_BASH=1` before starting Pi to have the context pruner
+replace repeated successful bash output of at least 1 KiB with a reference to
+the first identical visible output. Pi keeps each receipt intact. References
+count tool results from one in the current request. This option is off by
+default. The pruner checks batches of eight tool turns, keeps at least the
+last eight turns intact, and skips errors, images, spills and truncated
+previews. The session transcript stays intact.
+
 #### Pi add-on switches
 
 Pi reads these environment variables at startup. Set one to `0` to disable its

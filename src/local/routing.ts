@@ -1,4 +1,4 @@
-import { drawPosterior, type Prior } from './bandit.js';
+import { drawPosterior, posterior, type Evidence, type Prior } from './bandit.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { realpath } from 'node:fs/promises';
 import { setImmediate as metadataTurn } from 'node:timers/promises';
@@ -86,6 +86,40 @@ interface Task {
 // metadataDenied: an admission read said no and the route has not answered a real request since its last real
 // failure. Such a route stays in the draw with a small share instead of being skipped.
 interface Candidate { source: Source; adapter: Adapter; metadataDenied?: boolean }
+
+// Compare only candidates already admitted for this draw. A predicted delay
+// never becomes a hold: each fallback recomputes the pool from scratch.
+function capacityWeights(pool: Candidate[], adaptive: AdaptiveCapacity, observation: SourceStatus, now: number,
+  describe: (route: Candidate) => { local: Evidence; prior: Prior | undefined }, tools: boolean) {
+  const available = pool.flatMap(route => {
+    const id = route.source.id, scope = observation.cachedSharedQuotaKey(id), shared = observation.sharedScopedUsage(id);
+    const pressure = adaptive.pressure(id, scope, now, shared);
+    if ((pressure?.until ?? now) > now) return [];
+    const { local, prior } = describe(route);
+    const { alpha, beta } = posterior(local, prior, tools);
+    return [{ route, healthy: !route.metadataDenied && alpha >= beta, weight: pressure?.weight ?? 1,
+      limited: adaptive.load(id, scope, now, true) > 0, load: adaptive.load(id, scope, now) }];
+  });
+  const healthy = available.filter(peer => peer.healthy);
+  if (!healthy.length) return;
+  // Do not redirect a deferred route's share to a metadata denial or a peer
+  // with more expected failures than successes for this workload.
+  const deferred = available.length < pool.length;
+  const lightest = Math.min(...healthy.map(peer => peer.load));
+  const weights = new Map<Candidate, number>();
+  for (const { route, load, weight, limited } of healthy) {
+    // Smooth tiny samples and at most halve the posterior weight. Equal
+    // loads add no penalty beyond any existing spacing preference.
+    const spread = limited ? (2 + lightest) / (2 + load) : 1;
+    weights.set(route, Math.max(0.5, Math.min(weight, spread)));
+  }
+  if (!deferred) {
+    const floor = Math.min(...weights.values());
+    for (const peer of available) if (!peer.healthy) weights.set(peer.route, floor);
+  }
+  return weights;
+}
+
 function routeInput(adapter: Adapter, request: ModelRequest, textRequest: ModelRequest | undefined) {
   return textRequest && !adapter.modalities.includes('image') ? textRequest : request;
 }
@@ -786,7 +820,12 @@ export class StickyRouter {
     return withRoutingWorkload(currentRoutingWorkload(request), () => this.route(request, signal, fallback, skipped));
   }
   private async withTask(request: ModelRequest, explicit: boolean, complete: (task: Task, cwd: string) => Promise<Completion>) {
-    const cwd = await realpath(request.cwd);
+    const cwd = await realpath(request.cwd).catch((error: NodeJS.ErrnoException) => {
+      if (error.code === 'ENOENT' || error.code === 'ENOTDIR') {
+        throw new RequestError('The working directory does not exist', { failureReason: 'request_cwd' });
+      }
+      throw error;
+    });
     const ttlMs = this.options.sessionIdleTtlMs ?? SESSION_IDLE_TTL_MS;
     const sessionId = typeof request.sessionId === 'string' && request.sessionId.trim() ? request.sessionId.trim() : undefined;
     // An explicit source selection cannot inherit an automatic binding with the
@@ -813,7 +852,12 @@ export class StickyRouter {
       task = { original: taskTurns(request).at(-1) ?? '', switched: false, busy: true, lastUsedAt: startedNow };
       this.tasks.set(key, task);
     } else {
-      if (task.busy) throw new SourceError('upstream', 'A request for this task is already running; retry when it finishes');
+      if (task.busy) {
+        const message = 'A request for this task is already running';
+        // Never invite a replay while native work from a timed-out turn is settling.
+        if (task.settling) throw new SourceError('upstream', message, undefined, undefined, { failureReason: 'task_cleanup' });
+        throw new SourceError('task_busy', message + '. Retry when it finishes', 1, undefined, { failureReason: 'task_busy' });
+      }
       task.busy = true;
       task.lastUsedAt = startedNow;
       const latestTurn = taskTurns(request).at(-1);
@@ -1156,26 +1200,29 @@ export class StickyRouter {
         // A pinned session keeps its route across turns and switches only on failure,
         // quota/unavailability, idle expiry, or a new session ID.
         const bound = selected !== undefined && selected.source.id === task.source;
+        let deferred: Candidate[] | undefined;
         if (!selected) {
           const random = this.options.random ?? Math.random;
           const alternatives = !explicit && task.lastTruncatedSource
             ? ready.filter(candidate => candidate.source.id !== task.lastTruncatedSource)
             : ready;
-          const pool = alternatives.length ? alternatives : ready;
-          const adaptive = !explicit && pool.length > 1 ? this.options.adaptiveCapacity : undefined;
-          const drawAt = adaptive ? this.now() : 0;
-          const penaltyFor = (route: Candidate) => {
-            const { source } = route;
-            const metadata = route.metadataDenied ? METADATA_DENIED_PENALTY : 1;
-            const capacity = adaptive?.weight(source.id, observation.cachedSharedQuotaKey(source.id), drawAt, observation.sharedScopedUsage(source.id)) ?? 1;
-            const penalty = metadata * capacity;
-            return penalty === 1 ? {} : { metadataPenalty: penalty };
-          };
-          selected = drawPosterior(pool, route => ({
-            ...penaltyFor(route),
+          const candidates = alternatives.length ? alternatives : ready;
+          const adaptive = !explicit && candidates.length > 1 ? this.options.adaptiveCapacity : undefined;
+          const evidenceFor = (route: Candidate) => ({
             local: observation.localEvidence(route.source.id, workload),
             prior: this.options.fleetPrior?.(route.source.id)
-          }), toolsRequired, random);
+          });
+          const evidence = adaptive && new Map(candidates.map(route => [route, evidenceFor(route)]));
+          const describe = (route: Candidate) => evidence?.get(route) ?? evidenceFor(route);
+          const weights = adaptive && capacityWeights(candidates, adaptive, observation, this.now(), describe, toolsRequired);
+          const pool = weights ? candidates.filter(route => weights.has(route)) : candidates;
+          if (pool.length < candidates.length) deferred = candidates.filter(route => !pool.includes(route));
+          const penaltyFor = (route: Candidate) => {
+            const metadata = route.metadataDenied ? METADATA_DENIED_PENALTY : 1;
+            const penalty = metadata * (weights?.get(route) ?? 1);
+            return penalty === 1 ? {} : { metadataPenalty: penalty };
+          };
+          selected = drawPosterior(pool, route => ({ ...penaltyFor(route), ...describe(route) }), toolsRequired, random);
           if (shadow && context?.sink) {
             try {
               const alternate = shadow.draw(pool, route => ({ source: route.source.id, ...penaltyFor(route) }), toolsRequired);
@@ -1185,7 +1232,8 @@ export class StickyRouter {
             } catch { /* The experiment must never affect routing. */ }
           }
         }
-        for (const candidate of ready) if (candidate !== selected) skip(candidate.source.id, bound ? 'sticky_binding' : 'weighted_draw');
+        for (const candidate of ready) if (candidate !== selected) skip(candidate.source.id,
+          bound ? 'sticky_binding' : deferred?.includes(candidate) ? 'capacity_deferred' : 'weighted_draw');
         const unreserve = this.reserve(selected.source.id);
         const previousSource = task.source ?? lastSource;
         const switched = task.switched || (!bound && task.source !== undefined);

@@ -15,9 +15,9 @@ export const diagnosticOutcomes = ['passed', 'failed', 'cancelled', 'skipped'] a
 export const diagnosticKinds = ['user', 'setup', 'maintenance', 'diagnostic'] as const;
 export const diagnosticReasons = ['not_listed', 'disabled', 'retired', 'trial_in_progress', 'pending_setup', 'cooldown', 'tools_unsupported',
   'input_unsupported', 'context_not_approved', 'request_too_large', 'unavailable', 'already_attempted', 'request_refused', 'quality_tier_preferred', 'native_tools_preferred',
-  'idle_route_preferred', 'weighted_draw', 'sticky_binding', 'sticky', 'weighted', 'explicit', 'fallback', 'local'] as const;
+  'idle_route_preferred', 'capacity_deferred', 'weighted_draw', 'sticky_binding', 'sticky', 'weighted', 'explicit', 'fallback', 'local'] as const;
 export class DiagnosticInputError extends Error {}
-export const diagnosticErrors = ['not_installed', 'logged_out', 'quota', 'timeout', 'upstream', 'refused', 'cancelled'] as const;
+export const diagnosticErrors = ['not_installed', 'logged_out', 'quota', 'timeout', 'upstream', 'refused', 'cancelled', 'task_busy'] as const;
 
 export type ProviderFailureCause =
   | 'transient'
@@ -61,8 +61,8 @@ export const diagnosticFailureReasons = [
   'completion_model', 'completion_billing', 'completion_usage', 'completion_attestation', 'completion_protocol',
   'stream_read', 'stream_format', 'stream_incomplete', 'stream_cleanup',
   'turn_limit', 'token_limit', 'price_limit', 'deadline', 'terminated', 'length', 'refusal',
-  // Grunt's own pacing or single-request guard, not a provider limit.
-  'local_pacing', 'local_busy'
+  // Local request failures and limits.
+  'local_pacing', 'local_busy', 'task_busy', 'task_cleanup', 'request_cwd', 'unexpected_error'
 ] as const;
 export const diagnosticStreamCauses = [
   'expected_sse',
@@ -81,7 +81,10 @@ export const providerFinishReasons = ['stop', 'length', 'tool_calls', 'content_f
 const requestPhases = ['routing', 'checking_routes', 'preparing_handoff'] as const;
 const accountSlots = ['configured', 'anonymous', 'vaulted', 'local_session', 'managed'] as const;
 export const diagnosticPoolStates = ['idle', 'working', 'switching', 'transient_error', 'provider_exhausted', 'globally_exhausted'] as const;
-export const diagnosticRoutingPolicies = ['baseline', 'cost-shadow-v1', 'adaptive-capacity-v1', 'adaptive-capacity-v1+cost-shadow-v1'] as const;
+export const diagnosticRoutingPolicies = [
+  'baseline', 'cost-shadow-v1', 'adaptive-capacity-v1', 'adaptive-capacity-v1+cost-shadow-v1',
+  'adaptive-capacity-v2', 'adaptive-capacity-v2+cost-shadow-v1'
+] as const;
 
 export type ClientOutputKind = 'text' | 'tool';
 
@@ -210,8 +213,7 @@ export interface DiagnosticContext {
   poolState?: DiagnosticEvent['poolState'];
   recordClientOutput?: (kind: ClientOutputKind, delivery: NonNullable<DiagnosticEvent['outputDelivery']>, source?: string) => void;
   usableOutput?: { record?: (output: { source: string; kind: ClientOutputKind; at: number }) => void };
-  // Grunt's own pacing or busy guard ended the request, not a provider limit.
-  localLimit?: 'local_pacing' | 'local_busy';
+  failureReason?: DiagnosticEvent['failureReason'];
   scoredPoolDepth?: number;
   sessionExhaustionMs?: number;
   actor?: DiagnosticEvent['actor'];

@@ -33,6 +33,7 @@ const errorDescriptions: Record<NonNullable<DiagnosticEvent['errorCode']>, strin
   not_installed: 'Route is unavailable or setup is incomplete',
   logged_out: 'Provider authentication is unavailable',
   quota: 'Provider quota or rate limit was reached',
+  task_busy: 'A request for this task is already running',
   timeout: 'Provider attempt timed out',
   upstream: 'Provider attempt failed',
   refused: 'Request was refused',
@@ -43,6 +44,9 @@ function errorText(event: DiagnosticEvent, firstTokenAt?: number | null) {
   const { errorCode, failureReason, streamCause, httpStatus, networkCode, errorName, exitCode } = event;
   const description = failureReason === 'deadline' && errorCode === 'timeout'
     ? firstTokenAt == null ? 'First-output deadline elapsed' : 'Output idle deadline elapsed'
+    : failureReason === 'task_cleanup' ? 'The previous request is still cleaning up'
+    : failureReason === 'request_cwd' ? 'Working directory does not exist'
+    : failureReason === 'unexpected_error' ? 'Unexpected request failure'
     : isLocalLimitReason(failureReason) ? localLimitDetail(failureReason)
     : errorCode ? errorDescriptions[errorCode] : event.outcome === 'failed' ? 'Request failed' : null;
   if (description === null) return null;

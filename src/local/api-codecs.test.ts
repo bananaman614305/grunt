@@ -225,3 +225,35 @@ it.each(['long wait', 'image history'])('keeps public Pi context through retry p
     expect(await ready('pi')).toBe(false);
   } finally { clock.mockRestore(); await pool.close(); }
 });
+
+it.each(['grunt', 'unknown', 'fixture'])('rejects unattestable qualification target %s before routing', async model => {
+  const complete = vi.fn(async () => ({ text: 'unexpected' }));
+  const pool = new Sources([{ id: 'fixture', available: async () => true, complete }]);
+  try {
+    const response = await createLocalApp(pool).request('http://127.0.0.1:8788/v1/chat/completions', {
+      method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Grunt-Qualify': '1' },
+      body: JSON.stringify({ model, messages: [question], stream: true })
+    });
+    expect(response.status).toBe(400);
+    expect(complete).not.toHaveBeenCalled();
+  } finally { await pool.close(); }
+});
+
+it('attests the requested configured source without using another available route', async () => {
+  const registry = admitListed({ ...legacyKiloRegistry, adapters: legacyKiloRegistry.adapters.filter(a => ['kilo', 'zro'].includes(a.id)) });
+  const alternate = vi.fn(async () => ({ text: 'alternate' }));
+  const pool = new Sources([
+    { id: 'kilo', available: async () => true, complete: alternate },
+    { id: 'zro', available: async () => true, complete: async () => ({ text: 'confirmed' }) }
+  ], { registry: () => registry });
+  try {
+    const response = await createLocalApp(pool).request('http://127.0.0.1:8788/v1/chat/completions', {
+      method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Grunt-Qualify': '1' },
+      body: JSON.stringify({ model: 'zro', messages: [question] })
+    });
+    expect(response.status).toBe(200);
+    expect(response.headers.get('X-Grunt-Source')).toBe('zro');
+    expect(response.headers.get('X-Grunt-Adapter-SHA256')).toMatch(/^[a-f0-9]{64}$/);
+    expect(alternate).not.toHaveBeenCalled();
+  } finally { await pool.close(); }
+});

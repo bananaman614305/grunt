@@ -2,6 +2,7 @@ import { catalogModelOrder } from './model-catalog.js';
 import { KILO_FIXTURE_MODEL, legacyKiloRegistry } from './fixtures/kilo-registry.js';
 import { historicalAdapter, migratedAdapter } from './fixtures/declarative-transport.js';
 import { admitListed } from './fixtures/admitted-models.js';
+import { retryDisposition } from './api-codecs.js';
 import { estimatedInputTokens } from './source-contract.js';
 import { afterEach, expect, it, vi } from 'vitest';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
@@ -1129,7 +1130,9 @@ it('returns at the recovery deadline while unrouted native work cleans up, witho
     expect(elapsedMs).toBeLessThan(450);
     expect(cleaned).toBe(false);
     // The task stays reserved while the earlier native work cleans up.
-    await expect(pool.complete(request, AbortSignal.timeout(2000))).rejects.toThrow('A request for this task is already running');
+    const blocked = await pool.complete(request, AbortSignal.timeout(2000)).catch(e => e);
+    expect(blocked).toMatchObject({ code: 'upstream', diagnostics: { failureReason: 'task_cleanup' } });
+    expect(retryDisposition(blocked, request)).toEqual({ retryable: false, reason: 'upstream' });
     expect(native.complete).toHaveBeenCalledOnce();
     finishCleanup();
     await vi.waitFor(() => expect(cleaned).toBe(true));
