@@ -358,6 +358,32 @@ Grunt uses one simple, failure-only switching model for automatic (`model: "grun
 - **Exhausted pool.** When no route can answer, Grunt returns HTTP 429 with a
   `Retry-After` (the earliest known reset, or 60 seconds), never HTTP 402.
 
+### Usable-output shadow experiment
+
+`GRUNT_ROUTING_SHADOW=1` opts an automatic pool into the shadow experiment at
+daemon startup. With the variable unset, the daemon keeps no shadow evidence.
+The serving draw uses its normal policy. A second draw uses its own random
+source and the same eligible candidates, with no extra provider requests.
+Healthy sticky bindings go straight to their bound route.
+
+The shadow score estimates the probability of usable output per expected second
+of attempt time, including failed attempts. It learns from successful API text
+or validated tool delivery and elapsed provider faults. Cancellation, quota,
+and the shared recovery deadline stay outside provider fault evidence. Samples
+are grouped by workload, streaming mode, estimated input size, and output
+budget. Each eligible route needs recent samples in the matching group before a
+shadow draw. Ordinary loopback requests use the interactive profiles. Missing
+delivery evidence and sparse groups leave only the serving draw. Bounded
+shadow evidence lives in memory and expires after six hours or on daemon restart.
+
+The local diagnostic journal records a `route.shadow` event only when the two
+draws disagree. `source` is the serving draw, and `shadowSource` is the alternate.
+Read these events through `/v1/diagnostics/events?details=1` on the local daemon. The
+record says which routes the policies chose. An absent record can mean agreement,
+sparse data, or journal retention. Measuring latency or correctness for the
+alternate requires a matched evaluation with independently verified tasks.
+Unset the variable and restart to stop all shadow collection.
+
 ## 3. Slow loop, hot-add and scout mapping
 
 - **Loop.** `RegistrySync` fetches the registry every `REGISTRY_INTERVAL`

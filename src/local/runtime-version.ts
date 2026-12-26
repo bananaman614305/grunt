@@ -14,6 +14,11 @@ export function installedRuntimeVersion(): string | undefined {
   } catch { return undefined; }
 }
 
+/** Content revision of the packaged daemon. Source runs may have no build ID. */
+export function installedRuntimeBuild(): string | undefined {
+  return typeof GRUNT_BUNDLED_BUILD === 'undefined' ? undefined : GRUNT_BUNDLED_BUILD;
+}
+
 export async function runningRuntimeVersion(port: number, signal?: AbortSignal, fetcher = fetch) {
   try {
     const report = await fetchObservation({ port, limit: 0, fetcher, signal, timeoutMs: 3000 }) as { daemon?: { version?: unknown } };

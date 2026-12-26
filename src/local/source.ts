@@ -385,6 +385,7 @@ export class Sources {
   flushRoutingHistory() { return this.observation.flushRoutingHistory(); }
   auditAdapters() { return this.registeredRouter?.auditAdapters() ?? []; }
   diagnosticStore() { return this.diagnostics; }
+  routingPolicy(): 'baseline' | 'cost-shadow-v1' { return this.routing?.usableOutputShadow ? 'cost-shadow-v1' : 'baseline'; }
   observationConfig() {
     const timing = this.timing ?? PROVIDER_TIMING;
     return {
@@ -701,6 +702,9 @@ export class Sources {
     const parent = currentDiagnosticContext();
     const actor = parent?.actor ? { actor: parent.actor } : {};
     const context: DiagnosticContext = { ...actor, requestId: parent?.requestId ?? randomUUID(), kind: this.verifying.has(request.model) ? 'setup' : parent?.kind ?? 'user', ...(this.diagnostics ? { sink: this.diagnostics } : {}) };
+    if (this.routing?.usableOutputShadow && parent?.requestRecorded && parent.actor === 'client' && context.kind === 'user') {
+      context.usableOutput = parent.usableOutput = {};
+    }
     const run = () => activeRequestScope.run(Symbol('request'), () => withDiagnosticContext(context, async () => {
       const skipped = new Map<string, RouteSkip>();
       const started = Date.now(), startedMono = performance.now(), base = { version: 1 as const, requestId: context.requestId, kind: context.kind };

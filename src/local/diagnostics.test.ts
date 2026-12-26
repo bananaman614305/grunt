@@ -459,7 +459,8 @@ it('exposes cached diagnostics through protected loopback routes without new pro
   expect((await app.request('http://127.0.0.1:8788/v1/diagnostics/events?limit=99999')).status).toBe(400);
   const response = await app.request('http://127.0.0.1:8788/v1/chat/completions', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ model: 'good', cwd: '/tmp', messages: [{ role: 'user', content: 'hello' }], stream: false }) });
   expect(response.status).toBe(200); const id = response.headers.get('x-grunt-request-id'); expect(id).toMatch(/^[a-f0-9-]{36}$/);
-  const trace = await app.request('http://127.0.0.1:8788/v1/diagnostics/traces/' + id); expect((await trace.json()).events).toHaveLength(6);
+  const trace = await app.request('http://127.0.0.1:8788/v1/diagnostics/traces/' + id);
+  expect((await trace.json()).events).toContainEqual(expect.objectContaining({ type: 'request.first_text', outputDelivery: 'json' }));
   const legacy = await app.request('http://127.0.0.1:8788/v1/diagnostics/events');
   expect((await legacy.json()).events.map((e: DiagnosticEvent) => e.type)).not.toContain('request.output');
   const detailed = await app.request('http://127.0.0.1:8788/v1/diagnostics/events?details=1');
@@ -531,7 +532,7 @@ it('records malformed JSON, rejected content types and local housekeeping with a
     expect(response.status).toBe(item.status); const requestId = response.headers.get('X-Grunt-Request-Id'); expect(requestId).toMatch(/^[a-f0-9-]{36}$/);
     const trace = await value.trace(requestId!); expect(trace.events.map(row => row.type)).toEqual(['request.start', 'request.finish']);
     expect(trace.events[0]?.requestComposition !== undefined).toBe(item.status === 200);
-    expect(trace.events[1]).toMatchObject({ httpStatus: item.status, outcome: item.status === 200 ? 'passed' : 'failed' });
+    expect(trace.events[1]).toMatchObject({ httpStatus: item.status, outcome: item.status === 200 ? 'passed' : 'failed', usableOutputObserved: false });
     if (item.status === 200) expect(trace.events[1]).toMatchObject({ reason: 'local' });
     expect(JSON.stringify(trace)).not.toMatch(/SECRET/);
   }

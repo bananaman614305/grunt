@@ -171,6 +171,26 @@ it('marks version transitions once and labels metrics windows as whole hours', a
   await expect(second.value.metrics({ since: start + 10001 })).rejects.toThrow('Invalid diagnostic metrics window');
 });
 
+it('retains older diagnostics and counts absent usable output by trusted build and policy', async () => {
+  const first = await open(undefined, { runtimeVersion: '0.9.7' });
+  const old = event();
+  first.value.record(old);
+  await first.value.close();
+  const runtimeBuild = 'a'.repeat(64), routingPolicy = 'cost-shadow-v1';
+  const { value } = await open(first.path, { runtimeVersion: '0.9.7', runtimeBuild, routingPolicy });
+  const finished = event({ usableOutputObserved: false, runtimeBuild: 'b'.repeat(64), routingPolicy: 'baseline' });
+  value.record(finished);
+  const previous = (await value.trace(old.requestId)).events[0];
+  expect(previous).toMatchObject({ runtimeVersion: '0.9.7' });
+  expect(previous).not.toHaveProperty('runtimeBuild');
+  expect(previous).not.toHaveProperty('usableOutputObserved');
+  expect((await value.trace(finished.requestId)).events[0]).toMatchObject({ runtimeBuild, routingPolicy, usableOutputObserved: false });
+  const { buckets } = await value.metrics();
+  expect(buckets.filter(bucket => bucket.dimensions.type === 'release.marker').map(bucket => bucket.dimensions.runtimeBuild ?? '').sort()).toEqual(['', runtimeBuild]);
+  expect(buckets).toContainEqual(expect.objectContaining({ count: 1,
+    dimensions: expect.objectContaining({ type: 'request.finish', runtimeBuild, routingPolicy, usableOutputObserved: false }) }));
+});
+
 it('scopes display request/attempt counts to user traffic while keeping metered probe spend, fallback parity, and matched cache coverage', async () => {
   const { value } = await open();
   value.record(event({ type: 'request.finish', kind: 'user', source: 'kilo', outcome: 'passed', durationMs: 250 }));

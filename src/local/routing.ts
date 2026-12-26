@@ -1,5 +1,5 @@
 import { drawPosterior, type Prior } from './bandit.js';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { realpath } from 'node:fs/promises';
 import { setImmediate as metadataTurn } from 'node:timers/promises';
 import { taskTurns } from './harness.js';
@@ -19,6 +19,7 @@ import { describeRouteAdmission, dispatchGate } from '../model-gate.js';
 import { SourceAvailability } from './source-availability.js';
 import { currentDiagnosticContext, observeRequestPhase, withDiagnosticContext } from './diagnostic-types.js';
 import type { DiagnosticEvent } from './diagnostic-types.js';
+import type { UsableOutputShadow } from './usable-output-shadow.js';
 import { badToolReply, MAX_BENCH_SECONDS, RETIRE_AFTER_FAILURES, quotaHintSeconds, activeRoutingWorkload, routingWorkload, toolHold, generalHold, recoveryDeadline, sizeRefusal, outputTruncation, localRequestRefusal, currentRoutingWorkload, slowUpstreamFailure, unhintedRateLimit, upstreamRetryHint, withRoutingWorkload } from './routing-history.js';
 
 // Only a real request benches a route, never for longer than MAX_BENCH_SECONDS unless the provider
@@ -73,7 +74,7 @@ const metadataOnlyDenial = (code: ErrorCode | undefined, cause: string | undefin
   code !== 'logged_out' && code !== 'not_installed' && cause !== undefined && cause !== 'unconfigured' && cause !== 'auth_invalid';
 
 interface SkipCounts { limited: number; unconfigured: number; errored: number; local: number; localReason?: LocalLimitReason }
-export interface RoutingOptions { fixedChain?: boolean; fleetPrior?: (id: string) => Prior | undefined; attemptAcceptanceMs?: number; recoveryAttemptAcceptanceMs?: number; failedAttemptBudgetMs?: number; toolPreCommitStallMs?: number; firstToolPreCommitStallMs?: number; recoveryToolPreCommitStallMs?: number; coldProbeBudgetMs?: number; sessionIdleTtlMs?: number; scheduleRecovery?: (id: string, at: number) => void; registry: () => Registry; localOptIns?: ReadonlySet<string>; unrouted?: ReadonlySet<string>; random?: () => number; now?: () => number; pending?: ReadonlySet<string>; disabled?: ReadonlySet<string>; observation?: SourceStatus; availability?: SourceAvailability; attempt?: (source: Source, request: ModelRequest, signal: AbortSignal) => Promise<Completion>; observe?: (source: string, reason: NonNullable<DiagnosticEvent['reason']>, skipped?: boolean) => void; observeEligible?: (source: string, at: number) => void; dropped?: (source: string) => void }
+export interface RoutingOptions { fixedChain?: boolean; fleetPrior?: (id: string) => Prior | undefined; usableOutputShadow?: UsableOutputShadow; attemptAcceptanceMs?: number; recoveryAttemptAcceptanceMs?: number; failedAttemptBudgetMs?: number; toolPreCommitStallMs?: number; firstToolPreCommitStallMs?: number; recoveryToolPreCommitStallMs?: number; coldProbeBudgetMs?: number; sessionIdleTtlMs?: number; scheduleRecovery?: (id: string, at: number) => void; registry: () => Registry; localOptIns?: ReadonlySet<string>; unrouted?: ReadonlySet<string>; random?: () => number; now?: () => number; pending?: ReadonlySet<string>; disabled?: ReadonlySet<string>; observation?: SourceStatus; availability?: SourceAvailability; attempt?: (source: Source, request: ModelRequest, signal: AbortSignal) => Promise<Completion>; observe?: (source: string, reason: NonNullable<DiagnosticEvent['reason']>, skipped?: boolean) => void; observeEligible?: (source: string, at: number) => void; dropped?: (source: string) => void }
 interface Task {
   source?: string; lastTruncatedSource?: string; original: string; switched: boolean; busy: boolean;
   lastUsedAt: number;
@@ -221,7 +222,6 @@ export class ToolPreCommitTimeout extends SourceError {
     super('timeout', `${source} did not produce visible output or a valid tool reply within ${ms / 1000} seconds`,
       undefined, undefined, { failureReason: 'deadline' });
     this.replay = 'safe';
-    markProviderDeadlineFailure(this);
   }
 }
 
@@ -855,6 +855,9 @@ export class StickyRouter {
     const observedEligible = new Set<string>();
     const checking = new Map<string, Source>();
     const context = currentDiagnosticContext(), observeEligible = this.options.observeEligible;
+    const shadow = !explicit && context?.usableOutput
+      ? this.options.usableOutputShadow?.request(workload, request, signal) : undefined;
+    if (shadow && context?.usableOutput) context.usableOutput.record = shadow.delivered;
     const reportEligible = (id: string, at: number) => {
       if (!context?.sink || !observeEligible || observedEligible.has(id)) return;
       observedEligible.add(id);
@@ -1158,6 +1161,15 @@ export class StickyRouter {
             local: observation.localEvidence(route.source.id, workload),
             prior: this.options.fleetPrior?.(route.source.id)
           }), toolsRequired, random);
+          if (shadow && context?.sink) {
+            try {
+              const alternate = shadow.draw(pool, route => ({ source: route.source.id,
+                ...(route.metadataDenied ? { metadataPenalty: METADATA_DENIED_PENALTY } : {}) }), toolsRequired);
+              if (alternate && alternate !== selected) context.sink.record({ version: 1, id: randomUUID(), at: Date.now(),
+                requestId: context.requestId, kind: context.kind, type: 'route.shadow', source: selected.source.id,
+                shadowSource: alternate.source.id });
+            } catch { /* The experiment must never affect routing. */ }
+          }
         }
         for (const candidate of ready) if (candidate !== selected) skip(candidate.source.id, bound ? 'sticky_binding' : 'weighted_draw');
         const unreserve = this.reserve(selected.source.id);
@@ -1265,7 +1277,8 @@ export class StickyRouter {
             const dispatch = () => this.watchedAttempt?.(source, primaryPayload, child, caps)
               ?? this.options.attempt?.(source, primaryPayload, child)
               ?? observation.complete(source, primaryPayload, child);
-            return dispatchRoute(explicit ? undefined : this, source.id, dispatch);
+            return dispatchRoute(explicit ? undefined : this, source.id,
+              shadow ? () => shadow.track(source.id, child, dispatch) : dispatch);
           };
           const fail = async (source: Source, failure: SourceError, admittedAt: number) => {
             if (failure.code === 'cancelled') return;

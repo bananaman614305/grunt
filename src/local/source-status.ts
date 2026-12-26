@@ -8,7 +8,7 @@ import { acceptRoutingCompletion, routingAttemptHooks, withAttemptStream } from 
 import type { ObservedQuota, providerQuotaPolicy, SellerQuota } from './quota-policy.js';
 import type { MaintenanceEntry } from './maintenance.js';
 import { randomUUID } from 'node:crypto';
-import { diagnosticErrors, currentDiagnosticContext, isDiagnosticModel, recordAttemptFailure, sanitizeSafeDiagnosticMetadata, withDiagnosticContext } from './diagnostic-types.js';
+import { diagnosticErrors, diagnosticPoolStates, currentDiagnosticContext, isDiagnosticModel, recordAttemptFailure, sanitizeSafeDiagnosticMetadata, withDiagnosticContext } from './diagnostic-types.js';
 import type { DiagnosticContext, DiagnosticEvent, DiagnosticSink } from './diagnostic-types.js';
 import { freshInputLimitAt, inputRefusal, quotaHintSeconds, currentRoutingWorkload, inputSizeRefusal, localRequestRefusal, outputTruncation, nextRoutingPerformance, afterRoutingSuccess, toolHold, recoveryDeadline, mergeRoutingBackoff, nextRoutingBackoff } from './routing-history.js';
 import type { InputLimit, InputLimitChange, RoutingHistory, RoutingPerformance, RoutingWorkload, RoutingProfile, RoutingBackoff } from './routing-history.js';
@@ -25,7 +25,7 @@ export const AVAILABILITY_POSITIVE_MS = 30000;
 
 export const SOURCE_STATES = ['unknown', 'available', 'ready', 'answering', 'connecting', 'verifying', 'approval', 'limited', 'error', 'disabled', 'unavailable'] as const;
 export type SourceState = typeof SOURCE_STATES[number];
-export const POOL_STATES = ['idle', 'working', 'switching', 'transient_error', 'provider_exhausted', 'globally_exhausted'] as const;
+export const POOL_STATES = diagnosticPoolStates;
 export type PoolState = typeof POOL_STATES[number];
 export interface PoolStateInfo {
   state: PoolState;
@@ -751,6 +751,7 @@ export class SourceStatus {
           recordAttemptFailure(source.id, metadata, error.replay === 'safe');
         }
         this.diagnostics!.record({ ...metadata, ...base, id: randomUUID(), at: this.now(), type: 'attempt.finish', codingToolTurn,
+          ...(!cancelled && error instanceof SourceError && error.failureCause ? { providerFailureCause: error.failureCause } : {}),
           ...(acceptedMs === undefined ? {} : { acceptedMs }),
           ...(firstProgressAt === undefined ? {} : { firstOutputMs: Math.max(0, firstProgressAt - started) }),
           ...(toolChoiceEvidence.allConstrained && request.expectedFunctionCall ? { dispatchedToolCallPassed: false } : {}),

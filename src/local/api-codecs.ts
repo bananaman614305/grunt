@@ -5,7 +5,7 @@ import {
   PoolExhaustedError, REASONING_EFFORTS, RequestError, clientTextBlocks, effectiveReasoningEffort, endingOf,
   estimatedRequestBytes, extractCachedInputTokens, extractReasoningText, extractReasoningTokens, isHostedSearchToolType, validCachedInputTokens, validReasoningTokens
 } from './source-contract.js';
-import type { RequestComposition } from './diagnostic-types.js';
+import type { ClientOutputKind, RequestComposition } from './diagnostic-types.js';
 import type { Completion, ContentPart, ImageContentPart, Message, MessageContent, ModelRequest, ReasoningEffort, SourceError, Tool, ToolCall } from './source-contract.js';
 import { rememberImageLabel } from './image-input.js';
 import { asRecord } from './plain-object.js';
@@ -17,7 +17,7 @@ const array = (v: unknown): unknown[] => Array.isArray(v) ? v : [];
 export type InferenceEndpoint = 'chat' | 'messages' | 'responses';
 type Namespaces = ReadonlyMap<string, { namespace: string; name: string }>;
 type DecodedBody = Omit<ModelRequest, 'cwd' | 'model' | 'reasoningEffort'> & { userMessages: string[]; responseNamespaces?: Namespaces };
-type Frame = { event?: string; data: string };
+export type Frame = { event?: string; data: string; output?: ClientOutputKind };
 interface LiveStream {
   responseId?: string;
   // Responses repeats the complete text in its terminal event.
@@ -342,7 +342,8 @@ function countMessage(composition: RequestComposition, role: unknown, payload: u
   }
 }
 
-const frame = (event: string, data: Obj): Frame => ({ event, data: JSON.stringify({ type: event, ...data }) });
+const frame = (event: string, data: Obj, output?: ClientOutputKind): Frame => ({ event, data: JSON.stringify({ type: event, ...data }), ...(output ? { output } : {}) });
+const visibleText = (text: unknown) => typeof text === 'string' && /\S/.test(text) ? 'text' as const : undefined;
 
 // Chat Completions
 interface ChatUsage {
@@ -398,15 +399,16 @@ function chatValue(result: Completion, model: string, id = randomUUID(), created
 
 function chatFrames(value: Obj, includeUsage: boolean) {
   const base = { id: value.id, object: 'chat.completion.chunk', created: value.created, model: value.model };
-  const chunk = (delta: Obj, finish: unknown = null): Frame => ({
-    data: JSON.stringify({ ...base, choices: [{ index: 0, delta, finish_reason: finish }], ...(includeUsage ? { usage: null } : {}) })
+  const chunk = (delta: Obj, finish: unknown = null, output: ClientOutputKind | undefined = visibleText(delta.content)): Frame => ({
+    data: JSON.stringify({ ...base, choices: [{ index: 0, delta, finish_reason: finish }], ...(includeUsage ? { usage: null } : {}) }),
+    ...(output ? { output } : {})
   });
   function finish(result: Obj, emittedReasoning = false, live = false) {
     const choice = object(array(result.choices)[0]), message = object(choice.message);
     const out: Frame[] = [];
     if (!emittedReasoning && typeof message.reasoning_content === 'string' && message.reasoning_content) out.push(chunk({ reasoning_content: message.reasoning_content }));
     if (!live && message.content) out.push(chunk({ content: message.content }));
-    array(message.tool_calls).forEach((c, index) => out.push(chunk({ tool_calls: [{ ...object(c), index }] })));
+    array(message.tool_calls).forEach((c, index) => out.push(chunk({ tool_calls: [{ ...object(c), index }] }, null, 'tool')));
     out.push(chunk({}, choice.finish_reason));
     if (includeUsage) {
       const raw = object(result.usage);
@@ -504,9 +506,9 @@ function messageStart(value: Obj) {
 }
 const blockStart = (index: number, content_block: Obj) => frame('content_block_start', { index, content_block });
 const blockDelta = (index: number, delta: Obj) => frame('content_block_delta', { index, delta });
-const blockStop = (index: number) => frame('content_block_stop', { index });
+const blockStop = (index: number, output?: ClientOutputKind) => frame('content_block_stop', { index }, output);
 const emptyText = { type: 'text', text: '' };
-const textDelta = (index: number, text: unknown) => blockDelta(index, { type: 'text_delta', text });
+const textDelta = (index: number, text: unknown) => frame('content_block_delta', { index, delta: { type: 'text_delta', text } }, visibleText(text));
 
 function messageFinish(value: Obj, offset = 0): Frame[] {
   const out: Frame[] = [];
@@ -514,7 +516,7 @@ function messageFinish(value: Obj, offset = 0): Frame[] {
     const b = object(v), tool = b.type === 'tool_use', index = i + offset;
     out.push(blockStart(index, tool ? { ...b, input: {} } : emptyText),
       tool ? blockDelta(index, { type: 'input_json_delta', partial_json: JSON.stringify(b.input) }) : textDelta(index, b.text),
-      blockStop(index));
+      blockStop(index, tool ? 'tool' : undefined));
   });
   out.push(frame('message_delta', { delta: { stop_reason: value.stop_reason, stop_sequence: null }, usage: { output_tokens: object(value.usage).output_tokens } }),
     frame('message_stop', {}));
@@ -660,7 +662,7 @@ function responseValue(result: Completion, model: string, namespaces?: Namespace
 
 function numberedResponseFrame(): typeof frame {
   let sequence = 0;
-  return (event, data) => frame(event, { ...data, sequence_number: sequence++ });
+  return (event, data, output) => frame(event, { ...data, sequence_number: sequence++ }, output);
 }
 
 function responseFrames(emit = numberedResponseFrame()) {
@@ -676,13 +678,13 @@ function responseFrames(emit = numberedResponseFrame()) {
       start: () => [emit('response.output_item.added', { output_index, item: { ...item, status: 'in_progress', [tool ? field : 'content']: tool ? '' : [] } }),
         ...(tool ? [] : [emit('response.content_part.added', { ...common, part: { ...part, text: '' } })])],
       delta: (text = part.text) => tool ? emit(`${event}.delta`, { ...common, delta: item[field] })
-        : emit('response.output_text.delta', { ...common, delta: text, logprobs: [] }),
+        : emit('response.output_text.delta', { ...common, delta: text, logprobs: [] }, visibleText(text)),
       finish: () => [
         ...(tool ? [emit(`${event}.done`, { ...common, [field]: item[field] })] : [
           emit('response.output_text.done', { ...common, text: part.text, logprobs: [] }),
           emit('response.content_part.done', { ...common, part })
         ]),
-        emit('response.output_item.done', { output_index, item })
+        emit('response.output_item.done', { output_index, item }, tool ? 'tool' : undefined)
       ]
     };
   }

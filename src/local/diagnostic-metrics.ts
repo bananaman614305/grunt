@@ -14,6 +14,7 @@ const hour = (at: number) => Math.floor(at / DIAGNOSTIC_METRIC_HOUR_MS) * DIAGNO
 export interface DiagnosticMetricDimensions {
   type: DiagnosticEvent['type'] | 'overflow'; kind?: DiagnosticEvent['kind']; actor?: DiagnosticEvent['actor'];
   runtimeVersion?: string; source?: string; outcome?: DiagnosticEvent['outcome']; errorCode?: DiagnosticEvent['errorCode'];
+  runtimeBuild?: string; routingPolicy?: DiagnosticEvent['routingPolicy']; usableOutputObserved?: boolean; outputDelivery?: DiagnosticEvent['outputDelivery'];
   stage?: DiagnosticEvent['stage']; workDisposition?: DiagnosticEvent['workDisposition']; failureReason?: DiagnosticEvent['failureReason'];
 }
 export interface DiagnosticMetricBucket extends DiagnosticUsageCounters {
@@ -36,7 +37,8 @@ export const diagnosticMetricSchema = `
 const getMeta = async (db: Pick<Client, 'execute'> | Transaction, key: string) => (await db.execute({ sql: 'SELECT value FROM diagnostic_metric_meta WHERE key=?', args: [key] })).rows[0]?.value;
 const setMeta = (db: Pick<Client, 'execute'> | Transaction, key: string, value: number | string) => db.execute({ sql: 'INSERT INTO diagnostic_metric_meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value', args: [key, String(value)] });
 
-const dimensionKeys = ['kind', 'actor', 'runtimeVersion', 'source', 'outcome', 'errorCode', 'stage', 'workDisposition', 'failureReason'] as const;
+const dimensionKeys = ['kind', 'actor', 'runtimeVersion', 'runtimeBuild', 'routingPolicy', 'usableOutputObserved', 'outputDelivery', 'source',
+  'outcome', 'errorCode', 'stage', 'workDisposition', 'failureReason'] as const;
 
 function eventDimensions(event: DiagnosticEvent): DiagnosticMetricDimensions {
   const dimensions: DiagnosticMetricDimensions = { type: event.type };

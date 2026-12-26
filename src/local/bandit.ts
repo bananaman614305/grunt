@@ -6,6 +6,7 @@ export const DEFAULT_TPS = 15;
 export interface Evidence { wins: number; losses: number; speedCount: number; logTtft: number; logTps: number }
 export interface Prior { alpha: number; beta: number; toolAlpha: number; toolBeta: number; ttftP50Ms: number; tpsP50: number; distinctInstalls: number }
 export interface Speed { ttft: number; tps: number }
+export interface UsableOutputCost { usableMs: number; failureMs: number }
 const empty: Evidence = { wins: 0, losses: 0, speedCount: 0, logTtft: 0, logTps: 0 };
 export function validEvidence(value: unknown): value is Evidence {
   return !!value && typeof value === 'object' && Object.keys(empty).every(k => Number.isFinite((value as Evidence)[k as keyof Evidence]))
@@ -55,7 +56,9 @@ function normalTail(z: number) {
   return z >= 0 ? tail : 1 - tail;
 }
 
-export function drawPosterior<T>(routes: T[], describe: (route: T) => { local: Evidence; prior: Prior | undefined; metadataPenalty?: number }, tools: boolean, random: () => number): T {
+export function drawPosterior<T>(routes: T[], describe: (route: T) => {
+  local: Evidence; prior: Prior | undefined; metadataPenalty?: number; usableOutputCost?: UsableOutputCost
+}, tools: boolean, random: () => number): T {
   const draw = random();
   if (routes.length === 1) return routes[0]!;
   const arms = routes.map(describe);
@@ -68,12 +71,19 @@ export function drawPosterior<T>(routes: T[], describe: (route: T) => { local: E
       state = (Math.imul(1664525, state) + 1013904223) >>> 0;
       return (state + .5) / 2 ** 32;
     };
-    const params = arms.map(({ local, prior }) => ({ ...posterior(local, prior, tools), sigma: 1 / Math.sqrt(1 + local.speedCount) }));
+    const params = arms.map(({ local, prior, usableOutputCost }) => ({
+      ...posterior(local, prior, tools), sigma: 1 / Math.sqrt(1 + local.speedCount), usableOutputCost
+    }));
     for (let trial = 0; trial < 32; trial++) {
       const means = params.map(p => {
         const a = gamma(p.alpha, next), b = gamma(p.beta, next);
+        const reliability = a / (a + b);
+        if (p.usableOutputCost) {
+          const { usableMs, failureMs } = p.usableOutputCost;
+          return Math.log(1000 * reliability / (reliability * usableMs + (1 - reliability) * failureMs));
+        }
         const ttft = Math.exp(p.ttft + normal(next) * p.sigma), tps = Math.exp(p.tps + normal(next) * p.sigma);
-        return Math.log(a / (a + b) / (ttft / 1000 + 20 / tps));
+        return Math.log(reliability / (ttft / 1000 + 20 / tps));
       });
       const samples = means.map((m, i) => m + params[i]!.sigma * normal(next));
       let best = -Infinity, second = -Infinity, winner = -1;

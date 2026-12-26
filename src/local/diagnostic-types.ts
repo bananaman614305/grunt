@@ -5,7 +5,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import { quotaRetryAfter, TRANSIENT_RETRY_WINDOW_SECONDS } from './quota-timing.js';
 
-export const detailTypes = ['request.output', 'attempt.failure', 'route.eligible', 'account.available'] as const;
+export const detailTypes = ['request.output', 'request.first_text', 'request.first_tool', 'attempt.failure', 'route.eligible', 'route.shadow', 'account.available'] as const;
 export const observationTypes = ['request.input', 'request.phase', 'attempt.progress', 'attempt.queue', 'attempt.dequeue', 'attempt.dispatch'] as const;
 export const traceDetailTypes = new Set<string>([...detailTypes, ...observationTypes]);
 export const diagnosticTypes = ['request.start', 'request.finish', 'attempt.start', 'attempt.finish', 'attempt.usage', 'route.selection', 'route.skip', 'transport.finish', 'work.start', 'work.finish', 'release.marker', ...detailTypes, ...observationTypes] as const;
@@ -80,6 +80,10 @@ export const providerFinishReasons = ['stop', 'length', 'tool_calls', 'content_f
   'refusal', 'eos', 'eos_token', 'cancelled', 'canceled', 'max_output_tokens'] as const;
 const requestPhases = ['routing', 'checking_routes', 'preparing_handoff'] as const;
 const accountSlots = ['configured', 'anonymous', 'vaulted', 'local_session', 'managed'] as const;
+export const diagnosticPoolStates = ['idle', 'working', 'switching', 'transient_error', 'provider_exhausted', 'globally_exhausted'] as const;
+export const diagnosticRoutingPolicies = ['baseline', 'cost-shadow-v1'] as const;
+
+export type ClientOutputKind = 'text' | 'tool';
 
 export interface SafeDiagnosticMetadata {
   httpStatus?: number; transport?: 'http' | 'cli'; httpMethod?: 'GET' | 'POST';
@@ -110,6 +114,9 @@ export interface DiagnosticEvent extends SafeDiagnosticMetadata {
   reason?: typeof diagnosticReasons[number];
   actor?: 'client' | 'worker'; workerId?: string;
   stage?: typeof diagnosticStages[number]; parentId?: string; runtimeVersion?: string;
+  runtimeBuild?: string; routingPolicy?: typeof diagnosticRoutingPolicies[number]; turnId?: string;
+  poolState?: typeof diagnosticPoolStates[number]; providerFailureCause?: ProviderFailureCause;
+  outputDelivery?: 'sse' | 'json'; usableOutputObserved?: boolean; shadowSource?: string;
   workDisposition?: typeof diagnosticWorkDispositions[number];
   replaySafe?: boolean;
 }
@@ -199,6 +206,9 @@ export interface DiagnosticContext {
   incomplete?: boolean;
   responseBytes?: number;
   errorCode?: DiagnosticEvent['errorCode'];
+  poolState?: DiagnosticEvent['poolState'];
+  recordClientOutput?: (kind: ClientOutputKind, delivery: NonNullable<DiagnosticEvent['outputDelivery']>, source?: string) => void;
+  usableOutput?: { record?: (output: { source: string; kind: ClientOutputKind; at: number }) => void };
   // Grunt's own pacing or busy guard ended the request, not a provider limit.
   localLimit?: 'local_pacing' | 'local_busy';
   scoredPoolDepth?: number;
@@ -215,6 +225,8 @@ export const diagnosticUuid = /^[a-f0-9]{8}-[a-f0-9]{4}-[1-8][a-f0-9]{3}-[89ab][
 export const diagnosticIdentifier = ID_PATTERN;
 const publicModel = /^[a-zA-Z0-9][a-zA-Z0-9._:/+-]{0,159}$/;
 export const diagnosticRuntimeVersion = /^\d{1,4}\.\d{1,4}\.\d{1,4}(?:-[a-zA-Z0-9][a-zA-Z0-9.-]{0,39})?$/;
+export const diagnosticRuntimeBuild = /^[a-f0-9]{64}$/;
+export const diagnosticTurnId = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i;
 const secret = /(?:sk-[a-zA-Z0-9_-]{12,}|gh[pousr]_[a-zA-Z0-9]{12,}|AKIA[a-zA-Z0-9]{12,}|vault:|bearer|https?:|[?@\\\s])/i;
 export const isDiagnosticInteger = (n: unknown): n is number => Number.isSafeInteger(n) && Number(n) >= 0;
 export const isDiagnosticFinite = (n: unknown): n is number => typeof n === 'number' && Number.isFinite(n) && n >= 0 && n <= Number.MAX_SAFE_INTEGER;
@@ -262,6 +274,8 @@ export function sanitizeDiagnosticEvent(input: unknown): DiagnosticEvent | null 
   if (typeof v.attemptId === 'string' && diagnosticUuid.test(v.attemptId)) result.attemptId = v.attemptId;
   if (typeof v.parentId === 'string' && diagnosticUuid.test(v.parentId)) result.parentId = v.parentId;
   if (typeof v.runtimeVersion === 'string' && diagnosticRuntimeVersion.test(v.runtimeVersion)) result.runtimeVersion = v.runtimeVersion;
+  if (typeof v.runtimeBuild === 'string' && diagnosticRuntimeBuild.test(v.runtimeBuild)) result.runtimeBuild = v.runtimeBuild;
+  if (member(diagnosticRoutingPolicies, v.routingPolicy)) result.routingPolicy = v.routingPolicy;
   if (member(diagnosticStages, v.stage)) result.stage = v.stage;
   if (member(diagnosticWorkDispositions, v.workDisposition)) result.workDisposition = v.workDisposition;
   if (typeof v.source === 'string' && diagnosticIdentifier.test(v.source) && !secret.test(v.source)) result.source = v.source;
@@ -278,6 +292,7 @@ export function sanitizeDiagnosticEvent(input: unknown): DiagnosticEvent | null 
   if (member(requestPhases, v.phase)) result.phase = v.phase;
   if (member(accountSlots, v.account)) result.account = v.account;
   if (result.type === 'request.start') {
+    if (typeof v.turnId === 'string' && diagnosticTurnId.test(v.turnId)) result.turnId = v.turnId.toLowerCase();
     if (typeof v.caller === 'string' && /^[a-z][a-z0-9-]{0,31}$/.test(v.caller)
       && !secret.test(v.caller) && !/^(sk-|gsk-|nvapi-|xox[baprs]-|eyj)/.test(v.caller)) result.caller = v.caller;
     const composition = asRecord(v.requestComposition);
@@ -287,8 +302,16 @@ export function sanitizeDiagnosticEvent(input: unknown): DiagnosticEvent | null 
   }
   if (member(['chat', 'messages', 'responses'] as const, v.endpoint)) result.endpoint = v.endpoint;
   if (result.type === 'request.finish') {
+    if (member(diagnosticPoolStates, v.poolState)) result.poolState = v.poolState;
+    if (typeof v.usableOutputObserved === 'boolean') result.usableOutputObserved = v.usableOutputObserved;
     if (integer(v.scoredPoolDepth)) result.scoredPoolDepth = v.scoredPoolDepth;
     if (integer(v.sessionExhaustionMs)) result.sessionExhaustionMs = v.sessionExhaustionMs;
+  }
+  if ((result.type === 'request.first_text' || result.type === 'request.first_tool') && member(['sse', 'json'] as const, v.outputDelivery)) {
+    result.outputDelivery = v.outputDelivery;
+  }
+  if (result.type === 'route.shadow' && typeof v.shadowSource === 'string' && diagnosticIdentifier.test(v.shadowSource) && !secret.test(v.shadowSource)) {
+    result.shadowSource = v.shadowSource;
   }
   for (const field of ['promptBytes', 'responseBytes', 'maxOutputTokens'] as const) if (integer(v[field])) result[field] = v[field];
   if (integer(v.lastProgressAt) && v.lastProgressAt <= MAX_DATE_MS) result.lastProgressAt = v.lastProgressAt;
@@ -298,6 +321,9 @@ export function sanitizeDiagnosticEvent(input: unknown): DiagnosticEvent | null 
     }
   }
   if (result.type === 'attempt.finish') {
+    if (typeof v.providerFailureCause === 'string' && providerFailureCauses.has(v.providerFailureCause as ProviderFailureCause)) {
+      result.providerFailureCause = v.providerFailureCause as ProviderFailureCause;
+    }
     if (typeof v.dispatchedToolCallPassed === 'boolean') result.dispatchedToolCallPassed = v.dispatchedToolCallPassed;
     if (typeof v.codingToolTurn === 'boolean') result.codingToolTurn = v.codingToolTurn;
     if (finite(v.firstOutputMs)) result.firstOutputMs = v.firstOutputMs;
