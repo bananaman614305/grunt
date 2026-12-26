@@ -37,4 +37,6 @@ it('matches only prior dispatches and competing routes from the same draw', () =
     { type: 'route.selection', at: 6019, requestId: 'one', source: 'numes', reason: 'fallback' });
   expect(shadowCoverage(events)).toEqual({ matchedDispatches: 5, selections: 2, contested: 1,
     contestedWithIfm: 1, twoDeliveriesPerCandidate: 1, discountedDraws: 1 });
+  for (const event of events) if (event.httpStatus === 429) event.providerFailureCause = 'exhausted';
+  expect(shadowCoverage(events).discountedDraws).toBe(0);
 });

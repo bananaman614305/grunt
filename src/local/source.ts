@@ -298,7 +298,8 @@ export class Sources {
         ...(result?.outputTokens === undefined ? {} : { outputTokens: result.outputTokens }) });
       if (!adaptive || scoped && !observedScope) return;
       const retryAfter = error instanceof SourceError ? error.retryAfter : undefined;
-      const short429 = classified429 && (retryAfter === undefined || Number.isFinite(retryAfter) && retryAfter >= 0 && retryAfter <= TRANSIENT_RETRY_WINDOW_SECONDS);
+      const short429 = classified429 && classifySourceError(error) === 'transient'
+        && (retryAfter === undefined || Number.isFinite(retryAfter) && retryAfter >= 0 && retryAfter <= TRANSIENT_RETRY_WINDOW_SECONDS);
       try {
         adaptive.record(source.id, observedScope, { startedAt, finishedAt: at,
           outcome: result ? 'passed' : short429 ? 'rate_limit' : 'other', ...(retryAfter === undefined ? {} : { retryAfter }) });
@@ -437,7 +438,7 @@ export class Sources {
   auditAdapters() { return this.registeredRouter?.auditAdapters() ?? []; }
   diagnosticStore() { return this.diagnostics; }
   routingPolicy(): NonNullable<DiagnosticEvent['routingPolicy']> {
-    if (this.routing?.adaptiveCapacity) return this.routing.usableOutputShadow ? 'adaptive-capacity-v1+cost-shadow-v1' : 'adaptive-capacity-v1';
+    if (this.routing?.adaptiveCapacity) return this.routing.usableOutputShadow ? 'adaptive-capacity-v2+cost-shadow-v1' : 'adaptive-capacity-v2';
     return this.routing?.usableOutputShadow ? 'cost-shadow-v1' : 'baseline';
   }
   observationConfig() {

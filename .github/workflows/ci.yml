@@ -38,8 +38,8 @@ jobs:
       - run: pnpm install --frozen-lockfile --ignore-scripts
       - run: pnpm lint
       - run: pnpm test
-      - name: Check passive efficiency collection
-        run: python3 -m unittest discover -s scripts -p test_passive_efficiency_collector.py
+      - name: Check passive efficiency collection and provider metrics
+        run: python3 -m unittest discover -s scripts -p 'test_*.py'
       - id: build
         if: ${{ !cancelled() }}
         run: pnpm build

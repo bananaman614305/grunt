@@ -43,6 +43,39 @@ The second router receives work at 30, 60, 90, 119 and 120 seconds. The
 newer release avoids the duplicate refusal at 30 seconds. Both serve the
 first request at reset. Neither creates additional upstream capacity.
 
+## Remove the most productive provider
+
+Run `pnpm exec tsx scripts/supply-ablation-benchmark.ts` to compare baseline
+and adaptive routing. The default four seeds also run in the test suite.
+For each supply profile and scenario, count usable replies by route on a
+baseline run. Exclude the leader from both policies, reset their state and
+replay 100 independent sessions with paired random draws. A depleted pool
+costs the caller a simulated second before the next request. The cooldown
+scenario includes a 25-second outage across all providers.
+
+The following separate run used 32 additional supply profiles on Node 22.
+To reproduce it in Bash, pass the same seeds to each checkout.
+
+```bash
+mapfile -t seeds < <(python3 -c 'import random; print(*random.Random(20261226).sample(range(2**32),32), sep="\n")')
+pnpm exec tsx scripts/supply-ablation-benchmark.ts "${seeds[@]}"
+```
+
+| Simulated pool | Usable/min baseline → v2 | Usable out of 3,200 | Upstream 429s | Successful p90 in ms |
+| --- | ---: | ---: | ---: | ---: |
+| Healthy, full | 76.82 → 76.82 | 3,200 → 3,200 | 0 → 0 | 1,128 → 1,128 |
+| Healthy, leader removed | 71.44 → 71.44 | 3,200 → 3,200 | 0 → 0 | 1,211 → 1,211 |
+| Rate pressure, full | 52.25 → 54.70 | 3,200 → 3,200 | 1,887 → 1,416 | 1,756 → 1,705 |
+| Rate pressure, leader removed | 41.07 → 41.37 | 2,460 → 2,450 | 1,994 → 1,869 | 1,689 → 1,592 |
+| Cooldown, full | 40.93 → 42.24 | 2,457 → 2,456 | 1,534 → 1,198 | 1,756 → 1,701 |
+| Cooldown, leader removed | 32.03 → 32.30 | 1,888 → 1,883 | 1,605 → 1,511 | 1,662 → 1,559 |
+
+With the leader removed under pressure, 19 profiles got faster, nine slowed
+down and four tied. Total simulated time fell enough to raise throughput even
+though ten fewer requests succeeded. Measure both before enabling the policy.
+The fixture uses simple text replies and replenishing provider budgets. It
+does not model pinned coding conversations or predict live availability.
+
 ## Local observations
 
 Use the private diagnostics database and the exact runtime build digest.

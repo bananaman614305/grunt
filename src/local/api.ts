@@ -383,7 +383,13 @@ export function createLocalApp(sources: Sources, options: { cwd?: string; port?:
       const controller = new AbortController();
       const signal = AbortSignal.any([c.req.raw.signal, controller.signal]);
       const context = currentDiagnosticContext();
-      const qualification = c.req.header('X-Grunt-Qualify') === '1' ? sources.qualificationConfig(request.model) : undefined;
+      const qualifying = c.req.header('X-Grunt-Qualify') === '1';
+      const qualification = qualifying ? sources.qualificationConfig(request.model) : undefined;
+      // Unknown model names normally use automatic routing. A qualification
+      // request must never spend another source's quota or attest its reply.
+      if (qualifying && (!qualification || request.model === 'grunt' || !sources.sources.some(source => source.id === request.model))) {
+        return c.json(codec.invalidRequestBody(new Error('Qualification requires a configured registry source')), 400);
+      }
       const replyHeaders = (source?: string, model?: string) => {
         if (qualification && source === request.model && sources.qualificationConfig(source) === qualification) {
           c.header('X-Grunt-Adapter-SHA256', qualification);

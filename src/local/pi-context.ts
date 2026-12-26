@@ -313,6 +313,40 @@ function observations(messages: Message[], cwd: string) {
   return { observations: result, turn };
 }
 
+// Rebuild references from the visible request after masking. A branch change,
+// compaction or a newly masked original can never leave a dangling reference.
+function referenceRepeatedBash(messages: Message[], results: Observation[], turn: number) {
+  // Advance in batches to keep the provider cache prefix stable between batches.
+  const through = Math.floor(turn / RECENT_TOOL_TURNS) * RECENT_TOOL_TURNS - RECENT_TOOL_TURNS;
+  if (through < 2) return;
+  const plain = new Map<string, number>();
+  const receipted = new Map<string, number>();
+  let ordinal = 0;
+  for (const { index, turn: batch, call, message } of results) {
+    if (batch > through) break;
+    if (message.excludeFromContext) continue;
+    ordinal++;
+    if (messages[index] !== message || message.toolName !== 'bash' || call?.name !== 'bash'
+      || message.isError !== false || message.details?.truncation?.truncated || message.details?.gruntContext?.spill
+      || message.details?.gruntContext?.spillIndex || message.details?.fullOutputPath) continue;
+    const { content } = message;
+    if (!Array.isArray(content) || content.length !== 1 || content[0]?.type !== 'text') continue;
+    const { text } = content[0];
+    // Pi receipts differ per invocation. Keep each first line verbatim and
+    // compare only the body, without trusting the banner as evidence.
+    const banner = /^\[RECEIPT rcpt_\d+ \| [^\r\n\]]+\]\n/.exec(text)?.[0] ?? '';
+    const body = text.slice(banner.length);
+    if (Buffer.byteLength(body) < 1024) continue;
+    const originals = banner ? receipted : plain;
+    const original = originals.get(body);
+    if (original === undefined) originals.set(body, ordinal);
+    else {
+      const reference = `[Identical bash output to tool result #${original} in this history.]`;
+      messages[index] = { ...message, content: [{ ...content[0], text: banner + reference }] };
+    }
+  }
+}
+
 async function gitDiffStat(cwd: string) {
   try {
     const { stdout } = await runSafeGit(['diff', '--no-ext-diff', '--no-textconv', '--stat=76', '--stat-count=6'], {
@@ -334,6 +368,7 @@ function workingSet(cwd: string, diff: string, reads: ReadWindow[]) {
 }
 
 export function createPiContext() {
+  const referenceDuplicates = process.env.GRUNT_PI_DEDUP_BASH === '1';
   const pending = new Map<string, PendingRead>();
   const fingerprints = new Map<string, { path: string; value: string }>();
   let activeReads = new Map<string, ReadWindow>();
@@ -594,6 +629,7 @@ export function createPiContext() {
         }
       }
 
+      if (referenceDuplicates) referenceRepeatedBash(messages, results, turn);
       const reads = [...visible].filter(([id]) => !masked.has(id)).map(([, read]) => read);
       activeReads = new Map();
       for (const read of reads) {

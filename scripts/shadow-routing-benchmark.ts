@@ -7,7 +7,7 @@
 import { pathToFileURL } from 'node:url';
 import { AdaptiveCapacity } from '../src/local/adaptive-capacity.js';
 import { drawPosterior, evidence, update } from '../src/local/bandit.js';
-import type { DiagnosticEvent } from '../src/local/diagnostic-types.js';
+import { classifyHttpStatus, type DiagnosticEvent } from '../src/local/diagnostic-types.js';
 import { TRANSIENT_RETRY_WINDOW_SECONDS } from '../src/local/quota-timing.js';
 import { isLocalLimitReason } from '../src/local/source-contract.js';
 import { UsableOutputShadow } from '../src/local/usable-output-shadow.js';
@@ -91,7 +91,7 @@ export async function shadowBenchmark(draws = 4096) {
 // within one build because the journal cannot reconstruct them. Two prior
 // deliveries per candidate are necessary but not sufficient for a cost draw.
 type Observation = Pick<DiagnosticEvent, 'type' | 'at' | 'requestId' | 'source' | 'attemptId' | 'outcome' | 'reason' |
-  'errorCode' | 'httpStatus' | 'failureReason' | 'retryAfterSeconds' | 'usableOutputObserved'>;
+  'errorCode' | 'httpStatus' | 'providerFailureCause' | 'failureReason' | 'retryAfterSeconds' | 'usableOutputObserved'>;
 
 export function shadowCoverage(events: Observation[]) {
   const capacity = new AdaptiveCapacity();
@@ -110,6 +110,7 @@ export function shadowCoverage(events: Observation[]) {
       if (startedAt === undefined || startedAt > at) continue;
       counts.matchedDispatches++;
       const limited = event.errorCode === 'quota' && event.httpStatus === 429 && !isLocalLimitReason(event.failureReason)
+        && (event.providerFailureCause ?? classifyHttpStatus(429, retryAfter === undefined ? {} : { retryAfter }).cause) === 'transient'
         && (retryAfter === undefined || retryAfter >= 0 && retryAfter <= TRANSIENT_RETRY_WINDOW_SECONDS);
       capacity.record(source, undefined, { startedAt, finishedAt: at,
         outcome: event.outcome === 'passed' ? 'passed' : limited ? 'rate_limit' : 'other',

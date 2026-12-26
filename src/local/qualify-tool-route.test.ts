@@ -1245,3 +1245,56 @@ describe('qualify-tool-route coding competency suite', () => {
     });
   });
 });
+
+describe('native round-trip diagnostic', () => {
+  const options = { baseUrl: 'http://127.0.0.1:8788/v1', nativeCheck: true, source: 'alternate' };
+
+  async function run(scenario = 'pass') {
+    const requests: (ProbeRequest & { model: string })[] = [];
+    const headers: Headers[] = [];
+    const fetcher = async (_url: string, init: RequestInit) => {
+      const request = JSON.parse(String(init.body));
+      requests.push(request);
+      headers.push(new Headers(init.headers));
+      const first = requests.length === 1;
+      const order = request.messages[0].content.match(/order ([a-f0-9]+)/)[1];
+      const response = first && scenario !== 'text'
+        ? reply({ tool_calls: [{ index: 0, id: 'check-1', type: 'function', function: {
+          name: 'lookup_order', arguments: JSON.stringify({ order_id: scenario === 'wrong' ? 'unknown' : order })
+        } }] }, 'tool_calls')
+        : reply({ content: first || scenario === 'guess' ? 'order delivered' : JSON.parse(request.messages[2].content).tracking_number });
+      response.headers.set('X-Grunt-Source', scenario === 'fallback' ? 'other' : options.source);
+      response.headers.set('X-Grunt-Model', scenario === 'rotate' && !first ? 'different' : 'fixture-model');
+      response.headers.set('X-Grunt-Adapter-SHA256', 'a'.repeat(64));
+      return response;
+    };
+    const report = await qualifyToolRoute({ ...options, fetcher });
+    return { requests, headers, report };
+  }
+
+  it('pins both turns and verifies a fresh tool result without granting admission', async () => {
+    const { requests, headers, report } = await run();
+    expect(report).toMatchObject({ suite: 'native-round-trip-v1', verdict: 'pass', qualified: false, attestedModel: 'fixture-model' });
+    expect(requests.map(r => r.model)).toEqual(['alternate', 'alternate']);
+    expect(headers.map(h => h.get('X-Grunt-Qualify'))).toEqual(['1', '1']);
+    expect(requests[0]?.messages).toEqual([{ role: 'user', content: expect.not.stringContaining('lookup_order') }]);
+    expect(requests[0]?.tools[0]?.function.name).toBe('lookup_order');
+    expect(requests[1]?.messages[2]).toMatchObject({ role: 'tool', tool_call_id: 'check-1' });
+    expect(JSON.stringify(report)).not.toContain('tracking_number');
+  });
+
+  it.each(['text', 'wrong', 'guess', 'fallback', 'rotate'])('rejects %s', async scenario => {
+    const { report } = await run(scenario);
+    expect(report).toMatchObject({ verdict: 'fail', qualified: false });
+  });
+
+  it('refuses automatic routing and never retries or reports upstream error text', async () => {
+    const fetcher = vi.fn(async () => Response.json({ error: { code: 'private-error', message: 'private-message' } }, { status: 429 }));
+    await expect(qualifyToolRoute({ ...options, source: 'grunt', fetcher })).rejects.toThrow('explicit Grunt source');
+    const report = await qualifyToolRoute({ ...options, fetcher });
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    expect(report.verdict).toBe('inconclusive');
+    expect(report.turns[0]).toMatchObject({ httpStatus: 429, stage: 'call', passed: false });
+    expect(JSON.stringify(report)).not.toContain('private');
+  });
+});

@@ -451,3 +451,67 @@ it('passes through all hooks for another provider', async () => {
   expect(await hooks.context({ messages }, other)).toBeUndefined();
   expect(await hooks.toolCall(call, grunt())).toMatchObject({ block: true });
 });
+
+it('optionally references identical visible bash output in older batches without changing the transcript', async () => {
+  const output = 'build passed\n'.repeat(512);
+  const history: Message[] = [{ role: 'user', content: [text(output)] }];
+  const receipts = new PiReceipts();
+  for (let i = 1; i <= 32; i++) {
+    const event = { ...bashResult(output), toolCallId: `shell-${i}` };
+    const receipt = await receipts.toolResult(event, cwd);
+    history.push(...round({ ...event, content: receipt!.content as Result['content'] }, i));
+  }
+  const saved = structuredClone(history);
+  vi.stubEnv('GRUNT_PI_DEDUP_BASH', '0');
+  const normal = (await createPiContext().context({ messages: history }, grunt()))!.messages;
+  expect(normal).toEqual(saved);
+  vi.stubEnv('GRUNT_PI_DEDUP_BASH', '1');
+  const enabled = createPiContext();
+  const projected = (await enabled.context({ messages: history }, grunt()))!.messages;
+  const bytes = (messages: Message[]) => Buffer.byteLength(JSON.stringify(messages));
+  expect(bytes(projected)).toBeLessThan(bytes(normal) * 0.4);
+  expect(projected.map(message => message.toolCallId)).toEqual(history.map(message => message.toolCallId));
+  expect(projected.filter(message => message.role !== 'toolResult')).toEqual(history.filter(message => message.role !== 'toolResult'));
+  expect(observation(projected, 'shell-1')).toEqual(observation(saved, 'shell-1'));
+  expect(messageText(observation(projected, 'shell-24')).split('\n')[0]).toBe(messageText(observation(saved, 'shell-24')).split('\n')[0]);
+  expect(messageText(observation(projected, 'shell-24'))).toContain('tool result #1');
+  expect(projected.slice(-16)).toEqual(history.slice(-16));
+  expect(history).toEqual(saved);
+
+  const grown = [...history, ...round({ ...bashResult('new'), toolCallId: 'new' }, 33)];
+  expect((await enabled.context({ messages: grown }, grunt()))!.messages.slice(0, projected.length)).toEqual(projected);
+  const rebased = (await enabled.context({ messages: history.slice(3) }, grunt()))!.messages;
+  expect(observation(rebased, 'shell-2')).toEqual(observation(saved, 'shell-2'));
+  expect(messageText(observation(rebased, 'shell-3'))).toContain('tool result #1');
+});
+
+it('keeps errors, mixed content, spills, small and distinct outputs outside bash references', async () => {
+  vi.stubEnv('GRUNT_PI_DEDUP_BASH', '1');
+  const output = 'λ'.repeat(512);
+  const history: Message[] = [];
+  for (let i = 1; i <= 24; i++) {
+    const pair = round({ ...bashResult(output), toolCallId: `shell-${i}` }, i);
+    if (i === 1) pair[1].isError = true;
+    if (i === 2) pair[1].content.push({ type: 'image', data: 'AA==', mimeType: 'image/png' });
+    if (i === 3) pair[1].details = { fullOutputPath: '/tmp/test' };
+    if (i === 4) pair[1].details = { truncation: { truncated: true } };
+    if (i === 5 || i === 6) pair[1].content = [text('short')];
+    if (i === 7) pair[1].content = [text(output + ' ')];
+    history.push(...pair);
+  }
+  const projected = (await createPiContext().context({ messages: history }, grunt()))!.messages;
+  expect(projected.slice(0, 16)).toEqual(history.slice(0, 16));
+  expect(messageText(observation(projected, 'shell-9'))).toBe('[Identical bash output to tool result #8 in this history.]');
+});
+
+it('references the first remaining copy after older bash results are masked', async () => {
+  vi.stubEnv('GRUNT_PI_DEDUP_BASH', '1');
+  const output = 'a'.repeat(8192);
+  const history = Array.from({ length: 40 }, (_, i) =>
+    round({ ...bashResult(output), toolCallId: `shell-${i}` }, i)).flat();
+  const projected = (await createPiContext().context({ messages: history }, grunt()))!.messages;
+  const results = projected.filter(message => message.role === 'toolResult');
+  const first = results.findIndex(message => messageText(message) === output);
+  expect(first).toBeGreaterThan(0);
+  expect(messageText(results[first + 1])).toContain(`tool result #${first + 1} `);
+});

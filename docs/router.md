@@ -234,6 +234,14 @@ Grunt uses one simple, failure-only switching model for automatic (`model: "grun
   in place. A session pinned on an ineligible route during a text turn switches
   with a handoff when tools are attached.
 
+  To check an individual fallback, run
+  `node scripts/qualify-tool-route.mjs --native-check --source <configured-source-id>`.
+  Run it separately for each alternative. The diagnostic sends a synthetic
+  order lookup and verifies that the final reply includes the tracking number
+  returned by the tool. Each turn gets one attempt and must attest the same
+  source, model and adapter fingerprint. The report omits request and response
+  content. A pass leaves `qualified` false and does not change model admission.
+
   The scout runs the one-time coding competency probe with `node scripts/qualify-tool-route.mjs --base-url https://provider.example/v1 --model <model-id>`,
   or with `node scripts/qualify-tool-route.mjs --source <grunt-source-id>` for a configured
   Grunt route. Set `QUALIFY_TOOL_API_KEY` for an endpoint that requires a bearer
@@ -393,20 +401,26 @@ establish that a provider will accept the next request.
 
 ### Adaptive capacity experiment
 
-`GRUNT_ADAPTIVE_CAPACITY=1` opts in at daemon startup. The daemon uses up to 64
-local dispatch observations per route scope from the preceding 15 minutes.
-Repeated short provider rate limits separated by successful requests can reveal
-fewer 429s at wider spacing. A route with that pattern can lose up to half its
-existing draw weight while recent dispatch spacing falls inside the observed range. Recent
-success at close spacing can restore its full weight. Coarse, complete shared
-usage from the same scope can reduce the penalty. The daemon uses local
-dispatch times to infer spacing.
+`GRUNT_ADAPTIVE_CAPACITY=1` opts in at daemon startup. Diagnostics label this
+policy `adaptive-capacity-v2`. Leave the flag unset for baseline routing.
 
-The experiment changes only the odds of a contested automatic draw. Healthy
-sticky sessions stay bound, named routes and a sole eligible route serve as
-usual, and registry, model, input, tool, and retry checks still apply. The
-experiment adds no dispatch wait or cooldown. Existing provider resets still
-apply. Leave the flag unset for the default routing policy.
+The daemon retains up to 64 local dispatch observations per route scope over
+15 minutes. It compares recent load only among eligible candidates for the
+current request. A route with a transient 429 in the past minute may lose up
+to half its draw weight when a healthy peer has handled less traffic.
+
+Repeated failures at close spacing and successes at wider spacing can also
+predict a short interval after a successful call when the next call is likely
+to hit a limit. With strong evidence the router can prefer eligible, healthy
+peers for this draw. The prediction lasts at most 60 seconds from dispatch.
+The router recomputes alternatives on fallback and records skipped candidates
+as `capacity_deferred`. Recent close successes and complete shared usage
+from the same scope can weaken the prediction.
+
+The experiment adds no dispatch wait or cooldown. Healthy sticky sessions
+stay bound. Named routes and a sole eligible route serve as usual. Registry,
+model, input, tool and retry checks still apply. See the
+[provider loss benchmark](provider-resilience.md) for controlled comparisons.
 
 ### Usable-output shadow experiment
 

@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { existsSync, lstatSync, readlinkSync, realpathSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
@@ -1115,6 +1116,7 @@ export async function qualifyToolRoute({
   model,
   source,
   apiKey,
+  nativeCheck = false,
   cooldownMs = 0,
   latencyLimitMs,
   maxTokens = DEFAULT_MAX_TOKENS,
@@ -1163,6 +1165,51 @@ export async function qualifyToolRoute({
     check(sample.adapterSha256 === report.attestedAdapterSha256, 'Attested adapter configuration changed mid-qualification', 'route');
   };
 
+  const requestTurn = async (messages, tools, sample, hasPriorTurns) => {
+    const message = await sendTurn({
+      baseUrl, model, source, apiKey, messages, tools, toolChoice: 'auto',
+      maxTokens, latency, mode, fetcher, sleep, maxAttempts: nativeCheck ? 1 : maxAttempts,
+      baseBackoffMs, maxRetryDelayMs, maxRetryWaitMs, cooldownMs, hasPriorTurns, sample
+    });
+    assertConsistentAttestation(sample);
+    return message;
+  };
+
+  if (nativeCheck) {
+    check(source && source !== 'grunt' && !model && /^[a-z0-9][a-z0-9_-]*$/.test(source), 'Native check requires an explicit Grunt source ID', 'route');
+    report.suite = 'native-round-trip-v1';
+    // Keep diagnostic evidence separate from admission. Never print raw HTTP
+    // errors, tool arguments, provider text or exception messages in this mode.
+    const order = randomBytes(6).toString('hex');
+    const messages = [{ role: 'user', content: `What is the tracking number for order ${order}?` }];
+    const tools = [tool('lookup_order', 'Look up an order and its tracking number.', object({ order_id: string }))];
+    const sample = {};
+    let stage = 'call';
+    try {
+      const answer = await requestTurn(messages, tools, sample, false);
+      const call = answer.tool_calls?.[0];
+      check(sample.finishReason === 'tool_calls' && answer.tool_calls?.length === 1 && call.type === 'function'
+        && call.id.trim() && call.function.name === 'lookup_order', 'Invalid call');
+      let args;
+      try { args = JSON.parse(call.function.arguments); } catch { throw new ProbeError('Invalid arguments', 'model'); }
+      check(args?.order_id === order && Object.keys(args).length === 1, 'Wrong order');
+      report.turns.push({ stage, elapsedMs: sample.elapsedMs, passed: true });
+
+      stage = 'result';
+      const tracking = randomBytes(8).toString('hex');
+      messages.push(answer, { role: 'tool', tool_call_id: call.id, content: JSON.stringify({ tracking_number: tracking }) });
+      const result = await requestTurn(messages, tools, sample, true);
+      check(sample.finishReason === 'stop' && !result.tool_calls && result.content.includes(tracking), 'Missing tracking number');
+      report.turns.push({ stage, elapsedMs: sample.elapsedMs, passed: true });
+      report.verdict = 'pass';
+    } catch (error) {
+      const errorKind = error instanceof ProbeError ? error.errorKind : 'route';
+      report.turns.push({ stage, elapsedMs: sample.elapsedMs, passed: false, errorKind, httpStatus: sample.httpStatus });
+      if (errorKind === 'transient') report.verdict = 'inconclusive';
+    }
+    return report;
+  }
+
   // L1-L3: real in-memory read_file / apply_edit / run_tests coding competency tasks.
   for (const task of createCodingTasks()) {
     const workspace = { ...task.files };
@@ -1186,12 +1233,7 @@ export async function qualifyToolRoute({
       report.turns.push(sample);
       summary.turns += 1;
       try {
-        const message = await sendTurn({
-          baseUrl, model, source, apiKey, messages, tools: repairTools, toolChoice: 'auto',
-          maxTokens, latency, mode, fetcher, sleep, maxAttempts, baseBackoffMs, maxRetryDelayMs, maxRetryWaitMs,
-          cooldownMs, hasPriorTurns: hadPrior, sample
-        });
-        assertConsistentAttestation(sample);
+        const message = await requestTurn(messages, repairTools, sample, hadPrior);
         const parsedCalls = parseAnswer(message, repairTools, messages, sample);
         if (!parsedCalls.length) {
           check(editedAny, 'Stopped without editing any implementation file', 'model');
@@ -1273,13 +1315,14 @@ async function main() {
       'base-url': { type: 'string' },
       model: { type: 'string' },
       source: { type: 'string' },
+      'native-check': { type: 'boolean' },
       'cooldown-seconds': { type: 'string' },
       'latency-limit-seconds': { type: 'string' },
       help: { type: 'boolean' }
     }
   });
   if (values.help) {
-    console.log('Usage: node scripts/qualify-tool-route.mjs --base-url <URL ending in /v1> (--model <upstream-model-id> | --source <grunt-source-id>) [--cooldown-seconds <seconds>] [--latency-limit-seconds <seconds>]\nSet QUALIFY_TOOL_API_KEY for endpoints that require bearer authentication.\nExit codes: 0 = pass, 1 = fail, 2 = inconclusive (transient upstream error).');
+    console.log('Usage: node scripts/qualify-tool-route.mjs --base-url <URL ending in /v1> (--model <upstream-model-id> | --source <grunt-source-id> [--native-check]) [--cooldown-seconds <seconds>] [--latency-limit-seconds <seconds>]\n--native-check tests one native tool round trip without retries or coding qualification.\nSet QUALIFY_TOOL_API_KEY for endpoints that require bearer authentication.\nExit codes: 0 = pass, 1 = fail, 2 = inconclusive (transient upstream error).');
     return;
   }
   const defaultPort = /^\d+$/.test(process.env.GRUNT_PORT ?? '') && Number(process.env.GRUNT_PORT) >= 1 && Number(process.env.GRUNT_PORT) <= 65535
@@ -1295,6 +1338,7 @@ async function main() {
     baseUrl: url.href,
     model: values.model,
     source: values.source,
+    nativeCheck: values['native-check'],
     apiKey: process.env.QUALIFY_TOOL_API_KEY,
     cooldownMs,
     ...(latencyLimitMs !== undefined ? { latencyLimitMs } : {})

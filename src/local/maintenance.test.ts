@@ -310,6 +310,52 @@ it.each(['permissions', 'symlink'] as const)('refuses unsafe coordination %s bef
   if (kind === 'symlink') expect(await readFile(join(path, 'protected.db'), 'utf8')).toBe('preserved');
 });
 
+it('waits for a short reset instead of spending the quiet gap on a guaranteed deferral', async () => {
+  const reset = epoch + 30_000;
+  const check = vi.fn(async (): Promise<MaintenanceResult> => Date.now() < reset
+    ? { outcome: 'deferred', code: 'quota', retryAt: reset } : passed());
+  const item = queue({ directory: await directory(), providers: () => ['kilo'], check, random: () => 1 });
+  item.scheduleRecovery('kilo', reset);
+  await item.start();
+  await vi.advanceTimersByTimeAsync(reset - epoch - 1);
+  expect(item.snapshot().kilo?.nextCheckAt).toBe(reset);
+  expect(check).not.toHaveBeenCalled();
+  await vi.advanceTimersByTimeAsync(1);
+  await completed(item, 'kilo');
+  expect(check).toHaveBeenCalledOnce();
+  expect(item.snapshot().kilo).toMatchObject({ outcome: 'passed', lastAttemptAt: reset });
+});
+
+it('reschedules an armed reset when a longer hold arrives', async () => {
+  const check = vi.fn(async () => passed());
+  const item = queue({ directory: await directory(), providers: () => ['kilo'], check });
+  item.scheduleRecovery('kilo', epoch + 10_000);
+  await item.start();
+  await vi.advanceTimersByTimeAsync(5_000);
+  item.scheduleRecovery('kilo', epoch + 45_000);
+  await vi.advanceTimersByTimeAsync(39_999);
+  expect(item.snapshot().kilo?.nextCheckAt).toBe(epoch + 45_000);
+  expect(check).not.toHaveBeenCalled();
+  await vi.advanceTimersByTimeAsync(1);
+  await completed(item, 'kilo');
+  expect(check).toHaveBeenCalledOnce();
+  expect(item.snapshot().kilo?.lastAttemptAt).toBe(epoch + 45_000);
+});
+
+it('gives the daily slot to a ready sibling when another route has a later reset', async () => {
+  const check = vi.fn(async (_id: string) => passed());
+  const item = queue({ directory: await directory(), providers: () => ['kilo', 'perch'], check, random: () => 0 });
+  item.scheduleRecovery('kilo', epoch + MAINTENANCE_GAP);
+  await item.start();
+  await vi.advanceTimersByTimeAsync(0);
+  await until(() => check.mock.calls.length === 1);
+  expect(check.mock.calls[0]![0]).toBe('perch');
+  await completed(item, 'perch');
+  await vi.advanceTimersByTimeAsync(MAINTENANCE_GAP);
+  await completed(item, 'kilo');
+  expect(check.mock.calls.map(([id]) => id)).toEqual(['perch', 'kilo']);
+});
+
 it('rechecks a recently verified provider at its recovery deadline after the quiet gap', async () => {
   const check = vi.fn(async () => passed());
   const item = queue({ directory: await directory(), providers: () => ['kilo'], check, random: () => 0 });
@@ -395,7 +441,7 @@ it('reopens both general and bad-tool-reply holds when the maintenance check suc
     expect(schedule).toHaveBeenLastCalledWith('livekit', generalAt);
     await queue.start();
     await vi.advanceTimersByTimeAsync(0);
-    await completed(queue, 'livekit');
+    expect(queue.snapshot().livekit?.nextCheckAt).toBe(generalAt);
     await vi.advanceTimersByTimeAsync(generalAt - Date.now() - 1);
     expect(complete).not.toHaveBeenCalled();
     await vi.advanceTimersByTimeAsync(1);

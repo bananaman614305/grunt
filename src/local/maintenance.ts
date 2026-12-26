@@ -88,6 +88,12 @@ export class DailyMaintenance {
     }
     return at;
   }
+  // A known hold supersedes the daily slot in either direction. Checking it
+  // early can only defer and spend the shared quiet gap before the reset.
+  private nextDueAt(id: string) {
+    const recovery = this.recoveryAt(id);
+    return recovery === Infinity ? this.entries.get(id)!.nextCheckAt : recovery;
+  }
   private nextStartAt = 0;
   private contentionUntil = 0;
   private timer: ReturnType<typeof setTimeout> | undefined;
@@ -118,7 +124,7 @@ export class DailyMaintenance {
   snapshot(): Record<string, MaintenanceEntry> {
     return Object.fromEntries(this.ids().flatMap(id => {
       const entry = this.entries.get(id);
-      return entry ? [[id, { ...entry }]] : [];
+      return entry ? [[id, { ...entry, nextCheckAt: this.nextDueAt(id) }]] : [];
     }));
   }
   start(): Promise<void> {
@@ -196,8 +202,7 @@ export class DailyMaintenance {
   private schedule() {
     if (this.closed || this.active) return;
     if (this.timer) clearTimeout(this.timer);
-    this.reconcile();
-    const due = Math.min(...this.ids().map(id => Math.min(this.entries.get(id)?.nextCheckAt ?? this.now(), this.recoveryAt(id))));
+    const due = Math.min(...this.reconcile().map(id => this.nextDueAt(id)));
     // Revisit the provider list at least every minute, even if all current
     // providers are checked for today, so registry additions do not wait a day.
     const delay = Math.min(MAINTENANCE_GAP, Math.max(0, Math.max(this.nextStartAt, this.contentionUntil, due) - this.now()));
@@ -222,10 +227,10 @@ export class DailyMaintenance {
     });
   }
   private async checkNext() {
-    const ids = this.reconcile();
-    const recovery = ids.filter(id => this.recoveryAt(id) <= this.now())
+    const ids = this.reconcile(), now = this.now();
+    const recovery = ids.filter(id => this.recoveryAt(id) <= now)
       .sort((a, b) => this.recoveryAt(a) - this.recoveryAt(b))[0];
-    const id = recovery ?? ids.filter(id => this.entries.get(id)!.nextCheckAt <= this.now())
+    const id = recovery ?? ids.filter(id => this.nextDueAt(id) <= now)
       .sort((a, b) => this.entries.get(a)!.nextCheckAt - this.entries.get(b)!.nextCheckAt)[0];
     if (!id) return;
     const entry = this.entries.get(id)!;

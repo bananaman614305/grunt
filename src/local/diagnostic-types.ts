@@ -15,7 +15,7 @@ export const diagnosticOutcomes = ['passed', 'failed', 'cancelled', 'skipped'] a
 export const diagnosticKinds = ['user', 'setup', 'maintenance', 'diagnostic'] as const;
 export const diagnosticReasons = ['not_listed', 'disabled', 'retired', 'trial_in_progress', 'pending_setup', 'cooldown', 'tools_unsupported',
   'input_unsupported', 'context_not_approved', 'request_too_large', 'unavailable', 'already_attempted', 'request_refused', 'quality_tier_preferred', 'native_tools_preferred',
-  'idle_route_preferred', 'weighted_draw', 'sticky_binding', 'sticky', 'weighted', 'explicit', 'fallback', 'local'] as const;
+  'idle_route_preferred', 'capacity_deferred', 'weighted_draw', 'sticky_binding', 'sticky', 'weighted', 'explicit', 'fallback', 'local'] as const;
 export class DiagnosticInputError extends Error {}
 export const diagnosticErrors = ['not_installed', 'logged_out', 'quota', 'timeout', 'upstream', 'refused', 'cancelled', 'task_busy'] as const;
 
@@ -81,7 +81,10 @@ export const providerFinishReasons = ['stop', 'length', 'tool_calls', 'content_f
 const requestPhases = ['routing', 'checking_routes', 'preparing_handoff'] as const;
 const accountSlots = ['configured', 'anonymous', 'vaulted', 'local_session', 'managed'] as const;
 export const diagnosticPoolStates = ['idle', 'working', 'switching', 'transient_error', 'provider_exhausted', 'globally_exhausted'] as const;
-export const diagnosticRoutingPolicies = ['baseline', 'cost-shadow-v1', 'adaptive-capacity-v1', 'adaptive-capacity-v1+cost-shadow-v1'] as const;
+export const diagnosticRoutingPolicies = [
+  'baseline', 'cost-shadow-v1', 'adaptive-capacity-v1', 'adaptive-capacity-v1+cost-shadow-v1',
+  'adaptive-capacity-v2', 'adaptive-capacity-v2+cost-shadow-v1'
+] as const;
 
 export type ClientOutputKind = 'text' | 'tool';
 
