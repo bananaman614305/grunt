@@ -1,10 +1,15 @@
 // pnpm exec tsx scripts/supply-ablation-benchmark.ts [seed ...]
-// Copy this script unchanged into another revision's scripts/ to compare releases.
-import { pathToFileURL } from 'node:url';
+// Add --release to replay the same coding workload against the pinned revision.
+import { execFileSync } from 'node:child_process';
+import { copyFileSync, mkdirSync, mkdtempSync, rmSync, symlinkSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { codingPrompt, editCall, editTool, verifyEdit } from './coding-fixture.js';
 import { DECLARATIVE_OPENAI_INSTALL, type Registry } from '../src/registry.js';
 import { AdaptiveCapacity } from '../src/local/adaptive-capacity.js';
 import { observeAttemptDispatch } from '../src/local/diagnostic-types.js';
-import { Sources, SourceError, type Source } from '../src/local/source.js';
+import { Sources, SourceError, noteCapacityDispatch, type Source, type Message } from '../src/local/source.js';
 
 const start = Date.UTC(2026, 11, 26, 12);
 const origin = 'https://benchmark.invalid';
@@ -36,10 +41,15 @@ function p90(values: number[]) {
   return values.sort((a, b) => a - b)[Math.ceil(.9 * values.length) - 1] ?? null;
 }
 
-async function run(seed: number, scenario: Scenario, providers: ReturnType<typeof supply>, adaptive: boolean) {
+type Provider = ReturnType<typeof supply>[number] & { bucket?: number };
+
+async function run(seed: number, scenario: Scenario, providers: Provider[], adaptive: boolean, coding = false) {
+  // A parked account must never receive traffic, including when every free route is exhausted.
+  const parked = 'supply-parked';
+  const routes = coding ? [...providers, { ...providers[0]!, id: parked }] : providers;
   const registry: Registry = {
     version: 1, published: '2026-12-26',
-    adapters: providers.map(({ id }) => ({
+    adapters: routes.map(({ id }) => ({
       id, kind: 'model', modalities: ['text'], install: DECLARATIVE_OPENAI_INSTALL, signup: origin + '/signup', model,
       declarative: { baseUrl: origin, apiPath: '/v1/chat/completions', zeroPriceCheck: 'none',
         disclosure: 'Offline fixture', policyVersion: '1', policyUrl: origin + '/policy' }
@@ -49,29 +59,47 @@ async function run(seed: number, scenario: Scenario, providers: ReturnType<typeo
   let now = start, dispatches = 0, http429 = 0, failed = 0, noDispatch = 0, earlyRetries = 0, recovered = 0;
   const latency: number[] = [];
   const usableBySource: Record<string, number> = {};
-  const sources: Source[] = providers.map(({ id, latencyMs, refillMs, rejectionMs }) => {
+  let incorrect = 0, billingFailures = 0, aliasCollisions = 0;
+  const buckets = new Map<number, { refillAt: number; last: string }>();
+  const sources: Source[] = routes.map(({ id, latencyMs, refillMs, rejectionMs, bucket }, index) => {
+    const key = bucket ?? index;
+    const scope = `account:${key.toString(16).padStart(64, '0')}` as const;
+    const budget = buckets.get(key) ?? { refillAt: start, last: '' };
+    buckets.set(key, budget);
     usableBySource[id] = 0;
-    let refillAt = start, retryAt = start;
+    let retryAt = start;
     return {
       id, available: async () => true,
-      async complete() {
+      supportsFunctionTools: coding,
+      ...(coding ? { sharedQuotaKey: async () => scope } : {}),
+      accountParked: () => id === parked ? 'no_credit' : undefined,
+      async complete(request) {
+        if (id === parked) billingFailures++;
+        if (coding) noteCapacityDispatch(scope);
         observeAttemptDispatch({ account: 'configured' });
         dispatches++;
         if (now < retryAt) earlyRetries++;
-        // One token per provider. Rejections never extend the refill time.
+        // One token per upstream budget. Rejections never extend the refill time.
         const unavailable = scenario === 'cooldown' && now >= start + outage.from && now < start + outage.until;
-        if (unavailable || now < refillAt) {
+        if (unavailable || now < budget.refillAt) {
+          if (!unavailable && budget.last !== id) aliasCollisions++;
           http429++;
           now += rejectionMs;
-          const reset = unavailable ? start + outage.until : refillAt;
+          const reset = unavailable ? start + outage.until : budget.refillAt;
           const retryAfter = Math.max(1, Math.ceil((reset - now) / 1000));
           retryAt = now + retryAfter * 1000;
-          throw new SourceError('quota', 'Synthetic quota', retryAfter, undefined, { httpStatus: 429 });
+          const error = new SourceError('quota', 'Synthetic quota', retryAfter, undefined, { httpStatus: 429 });
+          if (coding) error.sharedQuota = { key: scope, retryAt };
+          throw error;
         }
-        refillAt = now + (scenario === 'healthy' ? 0 : refillMs);
+        budget.last = id;
+        budget.refillAt = now + (scenario === 'healthy' ? 0 : refillMs);
         usableBySource[id]!++;
         if (scenario === 'cooldown' && now >= start + outage.until) recovered++;
         now += latencyMs;
+        if (coding && JSON.stringify(request.tools) === JSON.stringify([editTool]) && request.messages.at(-1)?.content === codingPrompt) {
+          return { text: '', free: id !== parked, calls: [{ ...editCall, id: 'edit_' + dispatches }] };
+        }
         return { text: '42' };
       }
     };
@@ -82,16 +110,24 @@ async function run(seed: number, scenario: Scenario, providers: ReturnType<typeo
   const pool = new Sources(sources, { registry: () => registry, now: () => now, random: () => draw(),
     ...(adaptive ? { adaptiveCapacity: new AdaptiveCapacity() } : {}) });
   try {
+    const history: Message[] = [];
     for (let i = 0; i < requests; i++) {
+      if (i % 50 === 0) history.length = 0;
       // Pair the draws by request so extra fallback attempts cannot shift the next trial.
       draw = randomStream(seed ^ Math.imul(i + 1, 0x9e3779b9));
       const at = now, before = dispatches;
       try {
         const reply = await pool.complete({
-          model: 'grunt', cwd: '/tmp', messages: [{ role: 'user', content: 'What is 6 times 7?' }],
-          sessionId: 'independent-' + i, tools: [], stream: false
+          model: 'grunt', cwd: '/tmp', messages: [...history, { role: 'user', content: coding ? codingPrompt : 'What is 6 times 7?' }],
+          sessionId: coding ? 'sticky-' + Math.floor(i / 50) : 'independent-' + i, tools: coding ? [editTool] : [], stream: false
         }, new AbortController().signal);
-        if (reply.text !== '42') throw new Error('Unusable synthetic result');
+        if (coding) {
+          if (reply.free !== true) billingFailures++;
+          const call = reply.calls?.[0];
+          if (!call?.id || call.type !== 'function' || reply.calls?.length !== 1 || !verifyEdit(call)) { incorrect++; continue; }
+          history.push({ role: 'user', content: codingPrompt }, { role: 'assistant', content: '', tool_calls: [call] },
+            { role: 'tool', tool_call_id: call.id, content: 'Tests passed' });
+        } else if (reply.text !== '42') throw new Error('Unusable synthetic result');
         latency.push(now - at);
       } catch (error) {
         if (!(error instanceof SourceError) || error.code !== 'quota') throw error;
@@ -105,11 +141,11 @@ async function run(seed: number, scenario: Scenario, providers: ReturnType<typeo
     return { policy: pool.routingPolicy(), requests, usable: latency.length, usableBySource, elapsedMs,
       usablePerMinute: latency.length * 60_000 / elapsedMs,
       p90SuccessMs: p90(latency), latency,
-      dispatches, http429, failed, noDispatch, earlyRetries, recovered };
+      dispatches, http429, failed, noDispatch, earlyRetries, recovered, incorrect, billingFailures, aliasCollisions };
   } finally { await pool.close(); }
 }
 
-export async function replaySupply(seeds = [17, 1031, 4127, 6703]) {
+export async function replaySupply(seeds = developmentSeeds) {
   const trials = [];
   for (const seed of seeds) {
     const providers = supply(seed);
@@ -144,18 +180,146 @@ export function summarizeSupply(trials: Awaited<ReturnType<typeof replaySupply>>
   }));
 }
 
+export const previousRevision = '1b58b5b0fbcaee019141af651cdaefa0a98fd557';
+export const developmentSeeds = [17, 1031, 4127, 6703];
+export const confirmationSeeds = [3097176517, 783281455, 2681463106, 1973382560, 3882641956, 741940877, 1294893278, 4199738477];
+const variants = ['full', 'withoutTop', 'withoutTwo', 'withoutBucket'] as const;
+type Variant = typeof variants[number];
+type Arm = Awaited<ReturnType<typeof run>>;
+type Trial = { seed: number; scenario: Scenario; variant: Variant; removed: string[]; providers: Provider[]; arm: Arm };
+
+async function referenceTrials(seeds: number[]) {
+  const trials: Trial[] = [];
+  for (const seed of seeds) {
+    // Pair each route with a second name consuming the very same refill.
+    const providers = supply(seed).flatMap((route, bucket) => [
+      { ...route, bucket }, { ...route, id: route.id + '-alias', bucket, latencyMs: route.latencyMs + 50 }
+    ]);
+    for (const scenario of scenarios) {
+      const full = await run(seed, scenario, providers, false, true);
+      const ranked = [...providers].sort((a, b) => full.usableBySource[b.id]! - full.usableBySource[a.id]!);
+      const cuts = { full: [], withoutTop: ranked.slice(0, 1), withoutTwo: ranked.slice(0, 2),
+        withoutBucket: ranked.filter(p => p.bucket === ranked[0]!.bucket) };
+      for (const variant of variants) {
+        const removed = cuts[variant].map(p => p.id);
+        const remaining = providers.filter(p => !removed.includes(p.id));
+        const arm = variant === 'full' ? full : await run(seed, scenario, remaining, false, true);
+        trials.push({ seed, scenario, variant, removed, providers: remaining, arm });
+      }
+    }
+  }
+  return trials;
+}
+
+// Run the candidate's fixture against the pinned router in a separate process.
+// No checkout mutation or dependency installation, and no fallback to HEAD.
+function previousTrials(seeds: number[]): Trial[] {
+  const root = fileURLToPath(new URL('../', import.meta.url));
+  const cwd = mkdtempSync(join(tmpdir(), 'grunt-release-'));
+  try {
+    const archive = execFileSync('git', ['archive', previousRevision, 'src', 'registry', 'package.json', 'tsconfig.json'],
+      { cwd: root, maxBuffer: 32 << 20 });
+    execFileSync('tar', ['-xf', '-'], { cwd, input: archive });
+    symlinkSync(join(root, 'node_modules'), join(cwd, 'node_modules'), 'junction');
+    mkdirSync(join(cwd, 'scripts'));
+    for (const name of ['supply-ablation-benchmark.ts', 'coding-fixture.ts']) {
+      copyFileSync(join(root, 'scripts', name), join(cwd, 'scripts', name));
+    }
+    return JSON.parse(execFileSync(process.execPath, ['--import', 'tsx', 'scripts/supply-ablation-benchmark.ts',
+      '--reference', ...seeds.map(String)], { cwd, encoding: 'utf8', maxBuffer: 32 << 20 }));
+  } finally { rmSync(cwd, { force: true, recursive: true }); }
+}
+
+function aggregate(arms: Arm[]) {
+  const sum = (key: 'usable' | 'elapsedMs' | 'failed' | 'dispatches' | 'http429' | 'aliasCollisions' |
+    'incorrect' | 'billingFailures' | 'earlyRetries' | 'noDispatch' | 'recovered') =>
+    arms.reduce((total, arm) => total + arm[key], 0);
+  return { verified: sum('usable'), elapsedMs: sum('elapsedMs'), verifiedPerHour: sum('usable') * 3600000 / sum('elapsedMs'),
+    p90Ms: p90(arms.flatMap(arm => arm.latency)), failed: sum('failed'), dispatches: sum('dispatches'),
+    http429: sum('http429'), aliasCollisions: sum('aliasCollisions'), incorrect: sum('incorrect'),
+    billingFailures: sum('billingFailures'), earlyRetries: sum('earlyRetries'), noDispatch: sum('noDispatch'), recovered: sum('recovered') };
+}
+
+type Totals = ReturnType<typeof aggregate>;
+export function releaseFailures(previous: Totals, candidate: Totals, scenario: Scenario) {
+  const failures = [];
+  if (candidate.incorrect || candidate.billingFailures) failures.push('incorrect or unconfirmed free reply');
+  if (candidate.earlyRetries) failures.push('early retry');
+  if (scenario === 'cooldown' && (!candidate.noDispatch || !candidate.recovered)) failures.push('missing cooldown or recovery');
+  if (!candidate.verified || candidate.verified < previous.verified) failures.push('lost verified tasks');
+  if (candidate.p90Ms === null || candidate.p90Ms > (previous.p90Ms ?? 0) * 1.10) failures.push('p90 regression');
+  if (scenario !== 'healthy' && candidate.verifiedPerHour < previous.verifiedPerHour * .99) failures.push('throughput regression');
+  if (scenario === 'healthy' && (candidate.failed || candidate.http429 || candidate.verifiedPerHour < previous.verifiedPerHour)) {
+    failures.push('healthy regression');
+  }
+  return failures;
+}
+
+type Pair = Trial & { candidate: Arm };
+// Resample whole matched seeds. Recompute the rate from totals in every draw.
+function gainLowerBound(pairs: Pair[]) {
+  const random = randomStream(271828);
+  const gains = Array.from({ length: 2000 }, () => {
+    let n = 0, t = 0, n0 = 0, t0 = 0;
+    for (let i = 0; i < pairs.length; i++) {
+      const { candidate, arm } = pairs[Math.floor(random() * pairs.length)]!;
+      n += candidate.usable; t += candidate.elapsedMs;
+      n0 += arm.usable; t0 += arm.elapsedMs;
+    }
+    return n * t0 / (n0 * t) - 1;
+  });
+  return gains.sort((a, b) => a - b)[49]!;
+}
+
+export async function compareRelease(seeds = developmentSeeds, adaptive = false) {
+  if (!seeds.length || new Set(seeds).size !== seeds.length) throw new Error('Expected distinct seeds');
+  const pairs: Pair[] = [];
+  for (const trial of previousTrials(seeds)) {
+    pairs.push({ ...trial, candidate: await run(trial.seed, trial.scenario, trial.providers, adaptive, true) });
+  }
+  const summary = scenarios.flatMap(scenario => variants.map(variant => {
+    const subset = pairs.filter(pair => pair.scenario === scenario && pair.variant === variant);
+    const previous = aggregate(subset.map(pair => pair.arm));
+    const candidate = aggregate(subset.map(pair => pair.candidate));
+    const failures = releaseFailures(previous, candidate, scenario);
+    if (scenario === 'cooldown' && subset.some(pair => !pair.candidate.noDispatch || !pair.candidate.recovered)) {
+      failures.push('missing per-seed recovery');
+    }
+    return { scenario, variant, previous, candidate, failures, gainLower95: gainLowerBound(subset) };
+  }));
+  const confirmation = seeds.length === confirmationSeeds.length && confirmationSeeds.every(seed => seeds.includes(seed));
+  const blockers = summary.flatMap(row => row.failures.map(reason => row.scenario + ' ' + row.variant + ': ' + reason));
+  if (adaptive) {
+    if (!confirmation) blockers.push('confirmation seeds required');
+    const pressure = summary.find(row => row.scenario === 'pressure' && row.variant === 'withoutTop')!;
+    if (!(pressure.gainLower95 > 0)) blockers.push('no confirmed throughput gain without the leader');
+  }
+  return { previousRevision, seeds, adaptive, confirmation, passed: !blockers.length, blockers, summary, pairs };
+}
+
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const log = console.error;
   try {
     console.error = (...args) => {
       if (!String(args[0]).startsWith('grunt source: supply-')) log(...args);
     };
-    const seeds = process.argv.slice(2).map(Number);
+    const args = process.argv.slice(2);
+    const mode = args[0]?.startsWith('--') ? args.shift() : undefined;
+    if (mode && !['--release', '--adaptive', '--reference'].includes(mode)) throw new Error('Unknown benchmark mode');
+    const seeds = args.map(Number);
     if (seeds.some(seed => !Number.isInteger(seed) || seed < 0 || seed > 0xffffffff)) {
       throw new Error('Expected unsigned 32-bit integer seeds');
     }
-    const trials = await replaySupply(seeds.length ? seeds : undefined);
-    console.log(JSON.stringify({ summary: summarizeSupply(trials), trials }, (key, value) =>
-      key === 'latency' ? undefined : value, 2));
+    if (mode === '--reference') {
+      console.log(JSON.stringify(await referenceTrials(seeds)));
+    } else if (mode === '--release' || mode === '--adaptive') {
+      const report = await compareRelease(seeds.length ? seeds : confirmationSeeds, mode === '--adaptive');
+      console.log(JSON.stringify(report, (key, value) => key === 'latency' ? undefined : value, 2));
+      if (!report.passed) process.exitCode = 1;
+    } else {
+      const trials = await replaySupply(seeds.length ? seeds : undefined);
+      console.log(JSON.stringify({ summary: summarizeSupply(trials), trials }, (key, value) =>
+        key === 'latency' ? undefined : value, 2));
+    }
   } finally { console.error = log; }
 }

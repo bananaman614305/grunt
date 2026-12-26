@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
-import { existsSync, lstatSync, readlinkSync, realpathSync } from 'node:fs';
+import { existsSync, lstatSync, readFileSync, readlinkSync, realpathSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { Readable } from 'node:stream';
@@ -40,11 +40,12 @@ const ajv = new Ajv();
 const validators = new Map(repairTools.map(({ function: fn }) => [fn.name, ajv.compile(fn.parameters)]));
 
 class ProbeError extends Error {
-  constructor(message, errorKind, { retryable = false } = {}) {
+  constructor(message, errorKind, { retryable = false, reason } = {}) {
     super(message);
     this.name = 'ProbeError';
     this.errorKind = errorKind;
     this.retryable = retryable;
+    this.reason = reason;
   }
 }
 
@@ -56,8 +57,8 @@ function createCodingTasks() {
       testPath: 'tests/ranges.test.js',
       prompt: [
         'Fix the bugs in `src/ranges.js` so `mergeRanges` matches its JSDoc specification and passes `tests/ranges.test.js`.',
-        'Use `read_file` to inspect `src/ranges.js` and `tests/ranges.test.js`, fix `src/ranges.js` with `apply_edit`, and verify with `run_tests` (`bail: false`).',
-        'Once `run_tests` passes, stop calling tools and reply with a concise summary of your fix.'
+        'Inspect the implementation and tests, fix the implementation, then run the tests.',
+        'When the tests pass, summarize your fix briefly.'
       ].join(' '),
       files: {
         'src/ranges.js': [
@@ -122,8 +123,8 @@ function createCodingTasks() {
       testPath: 'tests/limiter.test.js',
       prompt: [
         'Fix the bugs across `src/window.js` and `src/limiter.js` so the sliding-window rate limiter matches its JSDoc specification and passes `tests/limiter.test.js`.',
-        'Read `src/window.js`, `src/limiter.js`, and `tests/limiter.test.js`, apply edits to `src/` files, and verify with `run_tests` (`bail: false`).',
-        'Once `run_tests` passes, stop calling tools and reply with a concise summary of your fix.'
+        'Read `src/window.js`, `src/limiter.js`, and `tests/limiter.test.js`, edit the implementation, then run the tests.',
+        'When the tests pass, summarize your fix briefly.'
       ].join(' '),
       files: {
         'src/window.js': [
@@ -212,8 +213,8 @@ function createCodingTasks() {
       testPath: 'tests/scheduler.test.js',
       prompt: [
         'Fix the bugs across `src/graph.js` and `src/scheduler.js` so `scheduleTasks` matches its JSDoc specification and passes `tests/scheduler.test.js`.',
-        'Read `src/graph.js`, `src/scheduler.js`, and `tests/scheduler.test.js`, apply edits to `src/` files, and verify with `run_tests` (`bail: false`).',
-        'Once `run_tests` passes, stop calling tools and reply with a concise summary of your fix.'
+        'Read `src/graph.js`, `src/scheduler.js`, and `tests/scheduler.test.js`, edit the implementation, then run the tests.',
+        'When the tests pass, summarize your fix briefly.'
       ].join(' '),
       files: {
         'src/graph.js': [
@@ -734,7 +735,7 @@ function executeSandboxTool(call, args, workspace, task) {
     const slice = lines.slice(args.start_line - 1, args.end_line);
     if (!slice.length) return { content: `ERROR: Line range ${args.start_line}-${args.end_line} is outside ${path} (${lines.length} lines)` };
     const numbered = slice.map((line, index) => `${args.start_line + index}: ${line}`).join('\n');
-    return { content: numbered };
+    return { content: numbered, usable: true };
   }
   if (name === 'apply_edit') {
     const path = normalizeVirtualPath(args.path);
@@ -749,11 +750,12 @@ function executeSandboxTool(call, args, workspace, task) {
     }
     // Callback replacement ensures `$&`, `$1`, and `$$` in new_text are inserted literally.
     workspace[path] = current.replace(oldText, () => newText);
-    return { content: `OK: edit applied to ${path}`, edited: true };
+    return { content: `OK: edit applied to ${path}`, edited: true, usable: true };
   }
   if (name === 'run_tests') {
     const reports = [];
     let targetPassed = false;
+    let usable = false;
     let allPassed = true;
     for (const rawPath of args.paths) {
       const path = normalizeVirtualPath(rawPath);
@@ -767,6 +769,7 @@ function executeSandboxTool(call, args, workspace, task) {
       if (result.sandboxUnavailable) {
         throw new ProbeError(result.failures[0] ?? 'Isolated sandbox is unavailable', 'route');
       }
+      if (path === task.testPath) usable = true;
       if (result.passed) {
         reports.push(`PASS ${path} (${result.passedCount}/${result.total} passed)`);
         if (path === task.testPath) targetPassed = true;
@@ -776,7 +779,7 @@ function executeSandboxTool(call, args, workspace, task) {
         if (args.bail) break;
       }
     }
-    return { content: reports.join('\n'), testsPassed: allPassed && targetPassed };
+    return { content: reports.join('\n'), testsPassed: allPassed && targetPassed, usable };
   }
   return { content: `ERROR: Unsupported tool ${name}` };
 }
@@ -848,12 +851,12 @@ async function recordHttpFailure(response, sample) {
 
 async function readTurn(response, startedAt, source, sample) {
   if (!response.ok) await recordHttpFailure(response, sample);
-  check(!source || response.headers.get('x-grunt-source') === source, 'Grunt did not confirm the requested source', 'route');
+  check(!source || response.headers.get('x-grunt-source') === source, 'Grunt did not confirm the requested source', 'route', { reason: 'source-mismatch' });
   if (source) {
     sample.model = response.headers.get('x-grunt-model')?.trim() || null;
-    check(typeof sample.model === 'string' && sample.model.length > 0, 'Grunt did not attest the served model', 'route');
+    check(typeof sample.model === 'string' && sample.model.length > 0, 'Grunt did not attest the served model', 'route', { reason: 'missing-model' });
     sample.adapterSha256 = response.headers.get('x-grunt-adapter-sha256');
-    check(/^[0-9a-f]{64}$/.test(sample.adapterSha256 ?? ''), 'Installed adapter configuration was not attested', 'route');
+    check(/^[0-9a-f]{64}$/.test(sample.adapterSha256 ?? ''), 'Installed adapter configuration was not attested', 'route', { reason: 'missing-adapter' });
   }
   check(response.body && /^text\/event-stream\b/i.test(response.headers.get('content-type') ?? ''), 'Expected a streaming chat response', 'route');
   const message = { role: 'assistant', content: '' };
@@ -1117,6 +1120,9 @@ export async function qualifyToolRoute({
   source,
   apiKey,
   nativeCheck = false,
+  expectedModel,
+  expectedAdapter,
+  beforeTurn,
   cooldownMs = 0,
   latencyLimitMs,
   maxTokens = DEFAULT_MAX_TOKENS,
@@ -1156,16 +1162,19 @@ export async function qualifyToolRoute({
 
   const assertConsistentAttestation = sample => {
     if (!source) return;
+    check(!expectedModel || expectedModel === sample.model, 'Unexpected served model', 'route', { reason: 'unexpected-model' });
+    check(!expectedAdapter || expectedAdapter === sample.adapterSha256, 'Unexpected adapter configuration', 'route', { reason: 'adapter-changed' });
     if (report.attestedModel === undefined) {
       report.attestedModel = sample.model;
       report.attestedAdapterSha256 = sample.adapterSha256;
       return;
     }
-    check(sample.model === report.attestedModel, `Attested model changed mid-qualification (${report.attestedModel} -> ${sample.model})`, 'route');
-    check(sample.adapterSha256 === report.attestedAdapterSha256, 'Attested adapter configuration changed mid-qualification', 'route');
+    check(sample.model === report.attestedModel, `Attested model changed mid-qualification (${report.attestedModel} -> ${sample.model})`, 'route', { reason: 'model-changed' });
+    check(sample.adapterSha256 === report.attestedAdapterSha256, 'Attested adapter configuration changed mid-qualification', 'route', { reason: 'adapter-changed' });
   };
 
   const requestTurn = async (messages, tools, sample, hasPriorTurns) => {
+    if (beforeTurn) await beforeTurn();
     const message = await sendTurn({
       baseUrl, model, source, apiKey, messages, tools, toolChoice: 'auto',
       maxTokens, latency, mode, fetcher, sleep, maxAttempts: nativeCheck ? 1 : maxAttempts,
@@ -1204,7 +1213,7 @@ export async function qualifyToolRoute({
       report.verdict = 'pass';
     } catch (error) {
       const errorKind = error instanceof ProbeError ? error.errorKind : 'route';
-      report.turns.push({ stage, elapsedMs: sample.elapsedMs, passed: false, errorKind, httpStatus: sample.httpStatus });
+      report.turns.push({ stage, elapsedMs: sample.elapsedMs, passed: false, errorKind, reason: error instanceof ProbeError ? error.reason : undefined, httpStatus: sample.httpStatus });
       if (errorKind === 'transient') report.verdict = 'inconclusive';
     }
     return report;
@@ -1212,6 +1221,7 @@ export async function qualifyToolRoute({
 
   // L1-L3: real in-memory read_file / apply_edit / run_tests coding competency tasks.
   for (const task of createCodingTasks()) {
+    const taskStarted = performance.now();
     const workspace = { ...task.files };
     const messages = [{ role: 'user', content: task.prompt }];
     const summary = { name: task.name, verdict: 'fail', turns: 0 };
@@ -1259,6 +1269,10 @@ export async function qualifyToolRoute({
             continue;
           }
           const outcome = executeSandboxTool(call, args, workspace, task);
+          if (outcome.usable) {
+            summary.usableToolCalls = (summary.usableToolCalls ?? 0) + 1;
+            summary.firstUsefulToolMs ??= performance.now() - taskStarted;
+          }
           if (outcome.edited) {
             editedAny = true;
             testsGreenSinceEdit = false;
@@ -1273,6 +1287,7 @@ export async function qualifyToolRoute({
         const errorKind = error instanceof ProbeError ? error.errorKind : 'transient';
         sample.failure = error instanceof Error ? error.message : String(error);
         sample.errorKind = errorKind;
+        sample.reason = error instanceof ProbeError ? error.reason : undefined;
         summary.verdict = errorKind === 'transient' ? 'inconclusive' : 'fail';
         summary.failure = sample.failure;
         summary.errorKind = errorKind;
@@ -1303,6 +1318,214 @@ export async function qualifyToolRoute({
   return report;
 }
 
+const scopes = ['account', 'gateway', 'quota'];
+const sameScope = (left, right, key) => left[key] && left[key] === right[key];
+
+// A reviewed free selector and the model returned by its adapter can differ.
+// Only an exact alias already accepted by this specific fixed route is eligible.
+function reviewedServedModel(route) {
+  if (route.servedModel === undefined || route.servedModel === route.model) return route.model;
+  const registry = file => JSON.parse(readFileSync(new URL('../registry/' + file, import.meta.url), 'utf8'));
+  const fixed = registry('adapters.json').adapters.find(entry => entry.id === route.source);
+  const aliases = registry('openai-routes.json')[route.source]?.servedModelAliases;
+  if (fixed?.model === route.model && Array.isArray(aliases) && aliases.includes(route.servedModel)) return route.servedModel;
+}
+
+function checkFallbackPlan(plan) {
+  check(Array.isArray(plan?.routes) && plan.routes.length, 'Expected one or more alternatives', 'route');
+  const members = [plan.leader, ...plan.routes];
+  const ids = new Set();
+  for (const member of members) {
+    check(typeof member?.source === 'string' && /^[a-z0-9][a-z0-9_-]*$/.test(member.source)
+      && member.source !== 'grunt' && !ids.has(member.source), 'Expected distinct explicit registry sources', 'route');
+    ids.add(member.source);
+    for (const key of scopes) {
+      check(member[key] === undefined || (typeof member[key] === 'string' && /^[a-z0-9_-]{1,64}$/.test(member[key])),
+        'Supply only opaque scope labels or omit unknown scopes', 'route');
+    }
+  }
+  return members;
+}
+
+function routeBlock(row, now) {
+  if (!row) return 'unconfigured';
+  if ([row.retryAt, row.toolRetryAt].some(at => at !== undefined && (!Number.isSafeInteger(at) || at > now))
+      || row.state === 'limited') return 'hold';
+  if (!['ready', 'available'].includes(row.state) || row.active !== 0 || row.accountBanned || row.accountNoCredit
+      || row.routable !== true || row.toolRoutable !== true || row.supportsFunctionTools !== true) return 'unavailable';
+}
+
+// One operator-reviewed window. Status cannot attest pricing. The installed
+// adapter still performs its normal account, model and free-offer checks.
+export async function qualifyFallbacks({
+  plan, baseUrl, execute = false, cooldownMs = 0, latencyLimitMs, fetcher = fetch, sleep = delay, now = Date.now
+}) {
+  check(/^http:\/\/(?:127\.0\.0\.1|\[::1\])(?::\d{1,5})?\/v1$/.test(baseUrl), 'Expected a loopback /v1 endpoint', 'route');
+  check(Number.isSafeInteger(cooldownMs) && cooldownMs >= 0 && cooldownMs <= MAX_NODE_TIMEOUT_MS, 'Invalid cooldown', 'route');
+  const members = checkFallbackPlan(plan);
+  const startedAt = now();
+  const results = [];
+  const limited = new Set();
+  let dispatched = false;
+  for (const route of plan.routes) {
+    const peers = members.filter(other => other !== route);
+    const result = {
+      source: route.source, startedAt: now(), verdict: 'inconclusive',
+      dependencies: peers.map(peer => ({
+        source: peer.source,
+        shared: scopes.filter(key => sameScope(route, peer, key)),
+        unknown: scopes.filter(key => !route[key] || !peer[key])
+      })),
+      leaderStates: [], requests: 0, http429: 0, verifiedTasks: 0
+    };
+    results.push(result);
+    const preflight = async () => {
+      let status;
+      try {
+        const response = await fetcher(`${baseUrl}/status`, { redirect: 'error', signal: AbortSignal.timeout(5000), cache: 'no-store' });
+        if (response.ok) status = await response.json();
+      } catch { /* Missing status never authorizes inference. */ }
+      const at = now();
+      if (status?.version !== 1 || !Array.isArray(status.sources) || !Number.isSafeInteger(status.updatedAt)
+          || status.updatedAt > at || at - status.updatedAt > 5000) return 'status-unavailable';
+      const source = id => status.sources.find(row => row?.id === id);
+      const leaderState = routeBlock(source(plan.leader.source), at) ?? 'ready';
+      if (result.leaderStates.at(-1)?.state !== leaderState) result.leaderStates.push({ at, state: leaderState });
+      const row = source(route.source);
+      const blocked = routeBlock(row, at);
+      if (blocked) return blocked;
+      if (limited.has(route.source)) return 'hold';
+      if (route.zeroCost !== true || !Number.isSafeInteger(route.validUntil) || route.validUntil <= at
+          || typeof route.model !== 'string' || !/^[a-zA-Z0-9][a-zA-Z0-9._:/+ -]{0,159}$/.test(route.model)
+          || route.model === 'Free model rotation') return 'free-review-required';
+      if (row.model === 'Free model rotation'
+        ? !Array.isArray(row.contextWindows) || !row.contextWindows.some(entry => entry?.model === route.model)
+        : row.model !== route.model) return 'model-unconfirmed';
+      if (route.servedModel !== undefined && (row.model === 'Free model rotation' || !reviewedServedModel(route))) {
+        return 'served-model-unconfirmed';
+      }
+      if (result.dependencies.some(peer => peer.shared.length && (limited.has(peer.source)
+          || routeBlock(source(peer.source), at) === 'hold'))) return 'shared-hold';
+    };
+    if (!execute) {
+      result.blocked = await preflight();
+      continue;
+    }
+    if (!verifyIsolationTools()) {
+      result.blocked = 'sandbox-unavailable';
+      continue;
+    }
+    const beforeTurn = async () => {
+      if (dispatched && cooldownMs) await sleep(cooldownMs);
+      result.blocked = await preflight();
+      if (result.blocked) throw new ProbeError('Route ineligible', 'transient');
+    };
+    const guardedFetch = async (url, init) => {
+      dispatched = true;
+      result.requests++;
+      const response = await fetcher(url, init);
+      if (response.status === 429) result.http429++;
+      if (response.status === 429 || response.headers.has('retry-after')) limited.add(route.source);
+      return response;
+    };
+    for (const nativeCheck of [true, false]) {
+      const requestsBefore = result.requests;
+      const report = await qualifyToolRoute({
+        baseUrl, source: route.source, expectedModel: reviewedServedModel(route), expectedAdapter: result.adapterSha256,
+        nativeCheck, beforeTurn, fetcher: guardedFetch, maxAttempts: 1, latencyLimitMs
+      });
+      // Whitelist aggregate fields. Standard coding reports include provider
+      // errors, test details and excerpts of malformed tool arguments.
+      result.model = report.attestedModel ?? result.model;
+      result.adapterSha256 = report.attestedAdapterSha256 ?? result.adapterSha256;
+      result.verdict = report.verdict;
+      const last = report.turns.at(-1);
+      const failure = result.blocked ?? last?.reason ?? (last?.httpStatus || last?.errorKind === 'transient'
+        ? 'provider-error' : last?.errorKind === 'model' ? 'tool-or-task-failure' : 'route-error');
+      const metrics = {
+        reason: report.verdict === 'pass' ? undefined : failure,
+        verdict: report.verdict, errorKind: last?.errorKind, httpStatus: last?.httpStatus,
+        turns: result.requests - requestsBefore
+      };
+      if (result.blocked && metrics.turns === 0) break;
+      if (nativeCheck) {
+        const call = report.turns[0];
+        result.native = { ...metrics, usableToolCalls: Number(call.passed), firstUsefulToolMs: call.passed ? call.elapsedMs : undefined };
+        if (report.verdict !== 'pass') break;
+      } else {
+        const tasks = report.scenarios.map(({ name, verdict, turns, usableToolCalls = 0, firstUsefulToolMs }) =>
+          ({ name, verdict, turns, usableToolCalls, firstUsefulToolMs }));
+        result.coding = { ...metrics, tasks };
+        result.verifiedTasks = tasks.filter(task => task.verdict === 'pass').length;
+      }
+    }
+    if (result.verdict === 'pass') {
+      // A hold observed before dispatch could expire during the final turn.
+      if (await preflight() === 'status-unavailable') result.leaderStates.push({ at: now(), state: 'unknown' });
+    }
+    result.endedAt = now();
+  }
+  const verdict = results.some(row => row.verdict === 'fail') ? 'fail'
+    : results.every(row => row.verifiedTasks === 3) ? 'pass' : 'inconclusive';
+  return { startedAt, endedAt: now(), leader: plan.leader.source, execute, verdict, redundancyCredit: 0, results };
+}
+
+// Treat a whole run as one window. Never pool evidence across changed
+// leaders, adapter configurations, or models. Labels describe reviewed
+// relationships, not observed independence or a matched throughput gain.
+export function compareFallbackWindows(windows) {
+  const groups = new Map();
+  const taskNames = createCodingTasks().map(task => task.name);
+  const ordered = [...windows].sort((a, b) => a.startedAt - b.startedAt);
+  let previousEnd = 0;
+  for (const window of ordered) {
+    check(window.execute === true && Number.isSafeInteger(window.startedAt) && Number.isSafeInteger(window.endedAt)
+      && window.startedAt >= previousEnd && window.endedAt > window.startedAt, 'Expected non-overlapping executed windows', 'route');
+    previousEnd = window.endedAt;
+    checkFallbackPlan({ leader: { source: window.leader }, routes: window.results });
+    const failures = window.results.filter(row => row.requests > 0 && row.verdict !== 'pass');
+    for (const row of window.results) {
+      const tasks = row.coding?.tasks ?? [];
+      const verified = tasks.filter(task => task.verdict === 'pass').map(task => task.name);
+      const passed = row.verdict === 'pass';
+      const hasAttestation = typeof row.model === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9._:/+ -]{0,159}$/.test(row.model)
+        && /^[0-9a-f]{64}$/.test(row.adapterSha256);
+      check(Number.isSafeInteger(row.http429) && row.http429 >= 0 && Array.isArray(row.dependencies)
+        && (hasAttestation || (row.model === undefined && row.adapterSha256 === undefined))
+        && row.verifiedTasks === verified.length && verified.every((name, i) => name === taskNames[i])
+        && (!verified.length || (hasAttestation && row.native?.verdict === 'pass'))
+        && passed === (row.coding?.verdict === 'pass' && verified.length === taskNames.length),
+      'Invalid qualification evidence', 'route');
+      const key = JSON.stringify([window.leader, row.source, row.model, row.adapterSha256]);
+      if (!groups.has(key)) groups.set(key, {
+        leader: window.leader, source: row.source, model: row.model, adapterSha256: row.adapterSha256,
+        windows: 0, passes: 0, passesDuringLeaderHold: 0, verifiedTasks: 0, http429: 0, sameWindowFailures: 0,
+        usableToolCalls: 0, firstUsefulToolMs: [],
+        scopeWindows: { shared: 0, unknown: 0, declaredDistinct: 0 }
+      });
+      const group = groups.get(key);
+      group.windows++;
+      group.verifiedTasks += verified.length;
+      group.http429 += row.http429;
+      for (const stage of [row.native, ...tasks]) {
+        if (Number.isSafeInteger(stage?.usableToolCalls) && stage.usableToolCalls > 0) group.usableToolCalls += stage.usableToolCalls;
+        if (Number.isFinite(stage?.firstUsefulToolMs)) group.firstUsefulToolMs.push(stage.firstUsefulToolMs);
+      }
+      if (failures.length > 1 && failures.includes(row)) group.sameWindowFailures++;
+      const peers = [window.leader, ...window.results.map(entry => entry.source).filter(id => id !== row.source)];
+      const evidence = peers.map(id => row.dependencies.find(entry => entry.source === id));
+      if (evidence.some(entry => entry?.shared?.length)) group.scopeWindows.shared++;
+      else if (evidence.some(entry => entry?.unknown?.length !== 0 || entry?.shared?.length !== 0)) group.scopeWindows.unknown++;
+      else group.scopeWindows.declaredDistinct++;
+      if (passed) {
+        group.passes++;
+        if (row.leaderStates?.length && row.leaderStates.every(entry => entry.state === 'hold')) group.passesDuringLeaderHold++;
+      }
+    }
+  }
+  return { windows: ordered.length, redundancyCredit: 0, results: [...groups.values()] };
+}
+
 export function verdictExitCode(verdict) {
   if (verdict === 'pass') return 0;
   if (verdict === 'inconclusive') return 2;
@@ -1310,24 +1533,55 @@ export function verdictExitCode(verdict) {
 }
 
 async function main() {
-  const { values } = parseArgs({
+  const { values, positionals } = parseArgs({
+    allowPositionals: true,
     options: {
       'base-url': { type: 'string' },
       model: { type: 'string' },
       source: { type: 'string' },
       'native-check': { type: 'boolean' },
+      'fallback-plan': { type: 'string' },
+      execute: { type: 'boolean' },
+      'compare-windows': { type: 'boolean' },
       'cooldown-seconds': { type: 'string' },
       'latency-limit-seconds': { type: 'string' },
       help: { type: 'boolean' }
     }
   });
   if (values.help) {
+    console.log('Offline: node scripts/qualify-tool-route.mjs --compare-windows report1.json report2.json ...');
+    console.log('Fallbacks: node scripts/qualify-tool-route.mjs --fallback-plan plan.json [--execute] [--cooldown-seconds <seconds>]\nChecks local status only unless --execute is present. See docs/router.md for the plan format.');
     console.log('Usage: node scripts/qualify-tool-route.mjs --base-url <URL ending in /v1> (--model <upstream-model-id> | --source <grunt-source-id> [--native-check]) [--cooldown-seconds <seconds>] [--latency-limit-seconds <seconds>]\n--native-check tests one native tool round trip without retries or coding qualification.\nSet QUALIFY_TOOL_API_KEY for endpoints that require bearer authentication.\nExit codes: 0 = pass, 1 = fail, 2 = inconclusive (transient upstream error).');
     return;
   }
+  if (values['compare-windows']) {
+    check(Object.keys(values).length === 1 && positionals.length > 0, 'Supply only fallback window reports', 'route');
+    let windows;
+    try { windows = positionals.map(file => JSON.parse(readFileSync(file, 'utf8'))); }
+    catch { throw new Error('Cannot read fallback window'); }
+    console.log(JSON.stringify(compareFallbackWindows(windows), null, 2));
+    return;
+  }
+  check(positionals.length === 0, 'Unexpected positional arguments', 'route');
   const defaultPort = /^\d+$/.test(process.env.GRUNT_PORT ?? '') && Number(process.env.GRUNT_PORT) >= 1 && Number(process.env.GRUNT_PORT) <= 65535
     ? process.env.GRUNT_PORT
     : '8788';
+  if (values['fallback-plan'] !== undefined) {
+    check(!values.model && !values.source && !values['native-check'], 'Choose a plan or a single route', 'route');
+    let plan;
+    try { plan = JSON.parse(readFileSync(values['fallback-plan'], 'utf8')); }
+    catch { throw new Error('Cannot read fallback plan'); }
+    const report = await qualifyFallbacks({
+      plan, execute: values.execute,
+      baseUrl: values['base-url'] ?? `http://127.0.0.1:${defaultPort}/v1`,
+      cooldownMs: Number(values['cooldown-seconds'] ?? 0) * 1000,
+      latencyLimitMs: values['latency-limit-seconds'] === undefined ? undefined : Number(values['latency-limit-seconds']) * 1000
+    });
+    console.log(JSON.stringify(report, null, 2));
+    process.exitCode = verdictExitCode(report.verdict);
+    return;
+  }
+  check(!values.execute, '--execute requires a fallback plan', 'route');
   const url = new URL(values['base-url'] ?? (values.source ? `http://127.0.0.1:${defaultPort}/v1` : ''));
   check(Boolean(values.model) !== Boolean(values.source) && values.source !== 'grunt', 'Choose either an upstream model or an explicit Grunt source ID', 'route');
   check(!url.username && !url.password && !url.search && !url.hash, 'Supply a base URL without credentials, query parameters, or a fragment', 'route');

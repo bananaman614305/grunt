@@ -1,3 +1,4 @@
+import { claudeContext } from './claude-context.js';
 import { textOnlyImageHistory } from './image-input.js';
 import { publicRepositoryLookup } from './public-repository.js';
 import { Hono } from 'hono';
@@ -189,8 +190,13 @@ export function createLocalApp(sources: Sources, options: { cwd?: string; port?:
       const caller = c.req.header('x-grunt-caller')?.toLowerCase()
         ?? callerAgents.find(([, pattern]) => pattern.test(c.req.header('user-agent') ?? ''))?.[0];
       const parsed = json ? await c.req.json().then(body => ({ body: object(body) }), (error: unknown) => ({ error })) : undefined;
-      if (parsed) c.set('inferenceBody', parsed);
       const composition = store && parsed && 'body' in parsed ? wireCodec(endpoint).measureComposition(parsed.body) : undefined;
+      const project = process.env.GRUNT_CLAUDE_CONTEXT === 'project';
+      if (parsed && 'body' in parsed && endpoint === 'messages' && caller === 'claude-code' && (composition || project)) {
+        const history = claudeContext(parsed.body, project);
+        if (composition) Object.assign(composition, history.counts);
+        c.set('inferenceBody', { body: history.body });
+      } else if (parsed) c.set('inferenceBody', parsed);
       store?.record({ version: 1, id: randomUUID(), at: started, requestId, kind: 'user', actor: 'client', type: 'request.start', endpoint,
         ...(turnId && diagnosticTurnId.test(turnId) ? { turnId } : {}),
         ...(caller === undefined ? {} : { caller }), ...(composition ? { requestComposition: composition } : {}) });

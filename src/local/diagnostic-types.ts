@@ -97,7 +97,9 @@ export interface SafeDiagnosticMetadata {
   errorName?: typeof diagnosticErrorNames[number];
 }
 const requestCompositionFields = ['systemBytes', 'userBytes', 'assistantBytes', 'toolResultBytes', 'otherMessageBytes', 'toolDefinitionBytes', 'toolCount'] as const;
-export type RequestComposition = Record<typeof requestCompositionFields[number], number>;
+const repeatedResultFields = ['repeatedTextResults', 'repeatedTextBytes', 'eligibleReadResults', 'eligibleReadBytesSaved', 'projectedReadBytesSaved'] as const;
+export type RequestComposition = Record<typeof requestCompositionFields[number], number>
+  & Partial<Record<typeof repeatedResultFields[number], number>>;
 
 export interface DiagnosticEvent extends SafeDiagnosticMetadata {
   version: 1; id: string; at: number; type: typeof diagnosticTypes[number]; requestId: string;
@@ -301,6 +303,7 @@ export function sanitizeDiagnosticEvent(input: unknown): DiagnosticEvent | null 
     const composition = asRecord(v.requestComposition);
     if (result.kind === 'user' && composition && requestCompositionFields.every(field => integer(composition[field]))) {
       result.requestComposition = Object.fromEntries(requestCompositionFields.map(field => [field, composition[field]])) as RequestComposition;
+      for (const field of repeatedResultFields) if (integer(composition[field])) result.requestComposition[field] = composition[field];
     }
   }
   if (member(['chat', 'messages', 'responses'] as const, v.endpoint)) result.endpoint = v.endpoint;

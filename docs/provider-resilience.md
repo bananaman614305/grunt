@@ -76,6 +76,73 @@ though ten fewer requests succeeded. Measure both before enabling the policy.
 The fixture uses simple text replies and replenishing provider budgets. It
 does not model pinned coding conversations or predict live availability.
 
+## Compare a candidate with the previous release
+
+Use a Git checkout containing the pinned usegrunt 0.10.91 commit
+(`1b58b5b0fbcaee019141af651cdaefa0a98fd557`), Node 22, Git, tar and
+the candidate's installed dependencies. The benchmark extracts the previous
+source into a temporary directory and runs the same fixture in both versions.
+A missing revision fails the comparison. Update `previousRevision` after
+publishing a release.
+
+```bash
+# The same two development seeds as CI
+pnpm exec tsx scripts/supply-ablation-benchmark.ts --release 17 4127
+# Held-out confirmation set, default routing
+pnpm exec tsx scripts/supply-ablation-benchmark.ts --release
+# Same confirmation set, opt-in adaptive routing
+pnpm exec tsx scripts/supply-ablation-benchmark.ts --adaptive
+```
+
+Each JSON report includes the seeds, removed routes, provider budgets, counts
+and elapsed simulated time. Append individual seeds to repeat a trial. Keep
+the eight confirmation seeds separate from development. Replace them before
+tuning against any published confirmation results.
+
+Each arm sends 100 tasks across two sticky sessions. The synthetic source
+returns a native file edit. The client checks the path, applies hidden tests
+to the trusted candidate function and carries the tool result into the next
+turn. These are repeated offline tests of routing and tool delivery. They do
+not estimate a live model's coding ability or wall-clock throughput.
+
+For each seed and scenario the previous router ranks routes by successful
+replies. Both versions use the full pool, then lose the leader, the top two
+routes, or the entire leader quota bucket in separate runs. Each bucket has
+two route names sharing one replenishing budget. An alias collision counts
+a 429 after the other name spent that budget. An early retry counts a
+dispatch before that route's own Retry-After deadline. The cooldown scenario
+also closes every bucket for 25 simulated seconds and checks for dispatch
+suppression and recovery after reset.
+
+The process exits with status 1 when a gate fails. Each scenario and pool
+must preserve the total verified count, keep successful p90 latency within
+10% and retain at least 99% of verified tasks per elapsed hour. Healthy pools
+require throughput parity, zero failures and zero 429s. Any early retry,
+incorrect edit, dispatch to a parked account or missing free attestation
+blocks promotion. Adaptive promotion also requires a positive lower bound
+for the relative throughput gain under pressure without the leader, using
+the confirmation seeds. The bound is the 2.5th percentile of 2,000 paired
+bootstrap samples over seeds. Idle seconds after pool exhaustion count in
+both rates.
+
+### Confirmation against 0.10.91
+
+The default candidate matched 0.10.91 in all 12 pools on the eight
+confirmation seeds. Each verified 8,629 of 9,600 simulated edits, with zero
+early retries, incorrect edits or billing failures. The same comparison
+against the later commit `a1cfc5b2` gave identical totals.
+
+| Under pressure | Verified out of 800, release → adaptive | Verified/hour | 429s | Alias collisions |
+| --- | ---: | ---: | ---: | ---: |
+| Full | 800 → 800 | 2,877.01 → 2,882.60 | 75 → 68 | 20 → 20 |
+| Leader removed | 800 → 800 | 2,872.80 → 2,926.55 | 127 → 50 | 34 → 13 |
+| Top two removed | 745 → 745 | 2,712.15 → 2,698.35 | 325 → 263 | 83 → 86 |
+| Leader bucket removed | 674 → 674 | 2,266.64 → 2,255.22 | 1,018 → 1,044 | 353 → 381 |
+
+Adaptive routing remains opt-in. The 1.87% gain without the leader had a
+lower bound of −0.04%. Removing the whole bucket instead reduced throughput
+by 0.50%.
+
 ## Local observations
 
 Use the private diagnostics database and the exact runtime build digest.
@@ -84,7 +151,7 @@ shadow coverage check. Both use an exclusive end.
 
 ```sh
 python3 scripts/provider_metrics.py --database "$DB" --build "$BUILD" \
-  --since "$START_MS" --until "$END_MS" --adventure
+  --since "$START_MS" --until "$END_MS" --adventure --capacity-window-minutes 10
 pnpm exec tsx scripts/shadow-routing-benchmark.ts "$DB" "$VERSION" "$START_ISO" "$END_ISO"
 ```
 
@@ -94,6 +161,21 @@ separate maintenance activity. Recovery is the first successful attempt that
 started after the latest exhaustion signal for a provider. Different models
 and accounts may be pooled. An unresolved episode remains open. Missing
 events and silence cannot establish provider uptime.
+
+The optional capacity report trains a median estimate on the first half of
+complete windows and checks it against later traffic. Each active window
+includes all its elapsed minutes. Empty windows are counted separately.
+Look at the number of observations, the held-out error, and the difference
+between pinned, weighted and fallback selections before trusting an estimate.
+Token rates require complete usage. A reply containing a tool call provides
+no guarantee that the arguments were usable or the task succeeded.
+
+Pass `--routing-database /path/to/routing-history.db` to include separate
+one-minute usage totals grouped by known quota scope. This store spans
+clients and builds. Its scopes cannot be joined to individual requests.
+Current diagnostic events lack quota keys, so an unknown scope cannot
+establish that two models have independent allowances. Neither the scope
+keys nor identifiers for individual requests appear in the report.
 
 The shadow check requires a single retained client build for the selected
 version. It estimates opportunities from retained competing routes and prior
