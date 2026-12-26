@@ -90,6 +90,9 @@ publishing a release.
 pnpm exec tsx scripts/supply-ablation-benchmark.ts --release 17 4127
 # Held-out confirmation set, default routing
 pnpm exec tsx scripts/supply-ablation-benchmark.ts --release
+# Experimental shared deadlines, then the independent-budget control
+pnpm exec tsx scripts/supply-ablation-benchmark.ts --coordinated
+pnpm exec tsx scripts/supply-ablation-benchmark.ts --coordinated --distinct
 # Same confirmation set, opt-in adaptive routing
 pnpm exec tsx scripts/supply-ablation-benchmark.ts --adaptive
 ```
@@ -108,18 +111,28 @@ not estimate a live model's coding ability or wall-clock throughput.
 For each seed and scenario the previous router ranks routes by successful
 replies. Both versions use the full pool, then lose the leader, the top two
 routes, or the entire leader quota bucket in separate runs. Each bucket has
-two route names sharing one replenishing budget. An alias collision counts
-a 429 after the other name spent that budget. An early retry counts a
-dispatch before that route's own Retry-After deadline. The cooldown scenario
-also closes every bucket for 25 simulated seconds and checks for dispatch
-suppression and recovery after reset.
+two route names sharing one replenishing budget. Both versions use their
+own production quota key derivation and pre-dispatch check. The aliases use
+the same synthetic credential, endpoint, installation and model. The
+`--distinct` control gives each name a separate credential and budget.
+In that control, removing the leader's bucket removes only the leader.
+
+An alias collision counts a 429 after the other name spent that budget.
+That can happen before either route has received a deadline. An early retry
+counts a dispatch before that route's own Retry-After deadline. A shared
+early retry counts a dispatch during a peer's Retry-After window when the
+route has no active deadline of its own. Both count even when the upstream
+accepts the request. The cooldown scenario closes every bucket for 25
+simulated seconds and checks for dispatch suppression and recovery after reset.
 
 The process exits with status 1 when a gate fails. Each scenario and pool
 must preserve the total verified count, keep successful p90 latency within
 10% and retain at least 99% of verified tasks per elapsed hour. Healthy pools
-require throughput parity, zero failures and zero 429s. Any early retry,
-incorrect edit, dispatch to a parked account or missing free attestation
-blocks promotion. Adaptive promotion also requires a positive lower bound
+require throughput parity, zero failures and zero 429s. Any early retry on
+a route's own deadline, incorrect edit, dispatch to a parked account or
+missing free attestation blocks promotion. The `--coordinated` experiment
+also requires zero shared early retries. Adaptive promotion also requires
+a positive lower bound
 for the relative throughput gain under pressure without the leader, using
 the confirmation seeds. The bound is the 2.5th percentile of 2,000 paired
 bootstrap samples over seeds. Idle seconds after pool exhaustion count in
@@ -129,7 +142,7 @@ both rates.
 
 The default candidate matched 0.10.91 in all 12 pools on the eight
 confirmation seeds. Each verified 8,629 of 9,600 simulated edits, with zero
-early retries, incorrect edits or billing failures. The same comparison
+retries before a route's own deadline, incorrect edits or billing failures. The same comparison
 against the later commit `a1cfc5b2` gave identical totals.
 
 | Under pressure | Verified out of 800, release → adaptive | Verified/hour | 429s | Alias collisions |
@@ -142,6 +155,23 @@ against the later commit `a1cfc5b2` gave identical totals.
 Adaptive routing remains opt-in. The 1.87% gain without the leader had a
 lower bound of −0.04%. Removing the whole bucket instead reduced throughput
 by 0.50%.
+
+### Shared quota experiment against 0.10.91
+
+`--coordinated` enables `GRUNT_SHARED_QUOTA_ALIASES=1` for the candidate.
+The eight confirmation seeds produced 1,278 shared early retries on the
+release and zero with coordination. HTTP 429s fell from 2,980 to 1,637 and
+alias collisions from 875 to 5. All 96 independent-budget trials matched
+the release, including per-route successes, elapsed time and dispatches.
+
+**Coordination failed the release gate.** Verified edits fell from 8,629
+to 8,428 of 9,600. Under pressure, removing the top two routes cost five
+edits and removing the leader's bucket cost 73. The four cooldown pools
+lost another 123 in total. Suppressing a redundant dispatch saves time,
+but a fixed number of tasks can then finish before the next refill. With
+the leader's bucket removed under pressure, the rate rose from 2,266.64
+to 2,377.57 verified edits per simulated hour while the count fell from
+674 to 601. The experiment remains opt-in.
 
 ## Local observations
 

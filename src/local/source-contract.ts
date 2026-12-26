@@ -6,7 +6,8 @@ import { currentDiagnosticContext, diagnosticFinishReasons, providerFinishReason
 import type { diagnosticErrors, ProviderFailureCause, SafeDiagnosticMetadata } from './diagnostic-types.js';
 import { asRecord } from './plain-object.js';
 
-export type CapacityScopeKey = `${'account' | 'ip' | 'provider'}:${string}`;
+// Only an allowance key attests that the same opaque scope is valid across route IDs.
+export type CapacityScopeKey = `${'allowance' | 'account' | 'ip' | 'provider'}:${string}`;
 export type ErrorCode = typeof diagnosticErrors[number];
 
 export class SourceError extends Error {

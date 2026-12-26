@@ -54,7 +54,16 @@ export interface RoutingHistorySnapshot { inputLimits?: (InputLimit & { source: 
 
 export type { CapacityScopeKey } from './source-contract.js';
 export const isCapacityScopeKey = (value: unknown): value is CapacityScopeKey =>
-  typeof value === 'string' && /^(?:account|ip|provider):[0-9a-f]{64}$/.test(value);
+  typeof value === 'string' && /^(?:allowance:[0-9a-f]{64}(?::[0-9a-f]{64})?|(?:account|ip|provider):[0-9a-f]{64})$/.test(value);
+// A configured allowance carries its old route digest as a suffix for mixed-version installs.
+export function allowanceKey(key: CapacityScopeKey): CapacityScopeKey | undefined {
+  if (key.startsWith('allowance:')) return `allowance:${key.split(':')[1]}`;
+}
+function quotaIdentities(source: string, key: CapacityScopeKey) {
+  const allowance = allowanceKey(key);
+  const legacy = allowance && key.split(':')[2];
+  return { owner: allowance ? '' : source, scope: allowance ?? key, legacy: legacy ? `account:${legacy}` : null };
+}
 export interface CapacityUsage {
   attempts: number; passed: number; failed: number; cancelled: number; rateLimited: number;
   inputTokens: number; outputTokens: number; knownInput: number; unknownInput: number; knownOutput: number; unknownOutput: number;
@@ -78,7 +87,7 @@ export interface CapacitySnapshot {
 export const CAPACITY_BUCKET_MS = 60_000;
 export const CAPACITY_USAGE_TTL_MS = 2 * 60 * 60 * 1000;
 const capacityUsageLimit = 4096;
-const capacityQuotaLimit = 512;
+export const CAPACITY_QUOTA_LIMIT = 512;
 const capacityFields = [
   ['passed', 'passed'], ['failed', 'failed'], ['cancelled', 'cancelled'], ['rateLimited', 'rate_limited'],
   ['inputTokens', 'in_tokens'], ['outputTokens', 'out_tokens'], ['unknownInput', 'unknown_in'], ['unknownOutput', 'unknown_out']
@@ -102,7 +111,9 @@ const capacityTotals = capacityFields.map(([field, column]) => `min(total(recent
 const capacityEmptyTotals = capacityFields.map(() => 'NULL').join(',');
 const capacityRead = `
   WITH wanted AS (
-    SELECT DISTINCT json_extract(value,'$[0]') AS source, json_extract(value,'$[1]') AS scope FROM json_each(?)
+    SELECT DISTINCT json_extract(value,'$[0]') AS source, json_extract(value,'$[1]') AS scope,
+      json_extract(value,'$[2]') AS owner, json_extract(value,'$[3]') AS quotaScope,
+      json_extract(value,'$[4]') AS legacy FROM json_each(?)
   ), recent AS (
     SELECT * FROM routing_capacity_usage WHERE bucket BETWEEN ? AND ?
   )
@@ -111,8 +122,10 @@ const capacityRead = `
     FROM recent GROUP BY source
   UNION ALL SELECT 'usage', recent.source, recent.scope, NULL, NULL, ${capacityTotals}, NULL, NULL, NULL
     FROM recent JOIN wanted USING(source,scope) GROUP BY recent.source,recent.scope
-  UNION ALL SELECT 'quota', q.source, q.scope, q.observedAt, q.resetAt, ${capacityEmptyTotals}, NULL, NULL, NULL
-    FROM routing_capacity_quota q JOIN wanted USING(source,scope) WHERE q.observedAt<=? AND q.resetAt>?
+  UNION ALL SELECT 'quota', wanted.source, wanted.scope, q.observedAt, q.resetAt, ${capacityEmptyTotals}, NULL, NULL, NULL
+    FROM routing_capacity_quota q JOIN wanted ON (
+      (q.source=wanted.owner AND q.scope=wanted.quotaScope) OR (q.source=wanted.source AND q.scope=wanted.legacy)
+    ) WHERE q.observedAt<=? AND q.resetAt>?
   UNION ALL SELECT 'meta', NULL, NULL, NULL, NULL, ${capacityEmptyTotals}, firstAt, lastAt, evictedThrough FROM routing_capacity_meta
 `;
 
@@ -548,30 +561,46 @@ export class RoutingHistory {
       || !isDiagnosticInteger(observedAt) || !validTime(observedAt) || observedAt > now || !isDiagnosticInteger(resetAt) || !validTime(resetAt)
       || resetAt <= observedAt || resetAt - observedAt > MAX_QUOTA_DELAY_SECONDS * 1000) return Promise.reject(unsafe());
     if (resetAt <= now) return Promise.resolve();
+    const { owner, scope, legacy } = quotaIdentities(source, scopeKey);
     return this.run(() => this.transaction(async tx => {
       await tx.execute({ sql: 'DELETE FROM routing_capacity_quota WHERE resetAt<=?', args: [now] });
-      const { count } = (await tx.execute({ sql: 'SELECT count(*) AS count FROM routing_capacity_quota WHERE (source,scope)<>(?,?)', args: [source, scopeKey] })).rows[0]!;
-      // Never discard another still-active quota observation to make space for a new scope.
-      if (Number(count) >= capacityQuotaLimit) throw unsafe();
-      await tx.execute({ sql: `INSERT INTO routing_capacity_quota(source,scope,observedAt,resetAt) VALUES (?,?,?,?)
-        ON CONFLICT(source,scope) DO UPDATE SET observedAt=excluded.observedAt,resetAt=excluded.resetAt
-        WHERE excluded.resetAt>resetAt OR (excluded.resetAt=resetAt AND excluded.observedAt>observedAt)`,
-      args: [source, scopeKey, observedAt, resetAt] });
+      const write = async (id: string, key: string, required: boolean) => {
+        const { count } = (await tx.execute({ sql: 'SELECT count(*) AS count FROM routing_capacity_quota WHERE (source,scope)<>(?,?)', args: [id, key] })).rows[0]!;
+        // Prefer the shared hold over an extra compatibility row when space runs out.
+        if (Number(count) >= CAPACITY_QUOTA_LIMIT) {
+          if (required) throw unsafe();
+          return;
+        }
+        await tx.execute({ sql: `INSERT INTO routing_capacity_quota(source,scope,observedAt,resetAt) VALUES (?,?,?,?)
+          ON CONFLICT(source,scope) DO UPDATE SET observedAt=excluded.observedAt,resetAt=excluded.resetAt
+          WHERE excluded.resetAt>resetAt OR (excluded.resetAt=resetAt AND excluded.observedAt>observedAt)`,
+        args: [id, key, observedAt, resetAt] });
+      };
+      await write(owner, scope, true);
+      if (legacy) await write(source, legacy, false);
     }));
   }
   capacityQuota(source: string, scopeKey: CapacityScopeKey, now = Date.now()): Promise<CapacityQuota | undefined> {
     if (!ID_PATTERN.test(source) || !isCapacityScopeKey(scopeKey) || !isDiagnosticInteger(now) || !validTime(now)) return Promise.reject(unsafe());
     return this.run(async () => {
+      const { owner, scope, legacy } = quotaIdentities(source, scopeKey);
       const { rows } = await this.contended(client => client.execute({ sql: `SELECT observedAt,resetAt FROM routing_capacity_quota
-        WHERE source=? AND scope=? AND observedAt<=? AND resetAt>?`, args: [source, scopeKey, now, now] }));
-      return activeCapacityQuota(rows[0]?.observedAt, rows[0]?.resetAt, now);
+        WHERE ((source=? AND scope=?) OR (source=? AND scope=?)) AND observedAt<=? AND resetAt>? ORDER BY resetAt DESC`,
+      args: [owner, scope, source, legacy, now, now] }));
+      for (const row of rows) {
+        const hold = activeCapacityQuota(row.observedAt, row.resetAt, now);
+        if (hold) return hold;
+      }
     });
   }
   capacitySnapshot(scopes: readonly CapacityScope[] = [], windowMs = CAPACITY_BUCKET_MS, now = Date.now()): Promise<CapacitySnapshot> {
     if (!isDiagnosticInteger(windowMs) || windowMs < 1 || windowMs > CAPACITY_USAGE_TTL_MS || !isDiagnosticInteger(now) || !validTime(now)
-      || scopes.length > capacityQuotaLimit || scopes.some(({ source, scopeKey }) => !ID_PATTERN.test(source) || !isCapacityScopeKey(scopeKey))) return Promise.reject(unsafe());
+      || scopes.length > CAPACITY_QUOTA_LIMIT || scopes.some(({ source, scopeKey }) => !ID_PATTERN.test(source) || !isCapacityScopeKey(scopeKey))) return Promise.reject(unsafe());
     const from = capacityBucket(now - windowMs);
-    const wanted = JSON.stringify(scopes.map(({ source, scopeKey }) => [source, scopeKey]));
+    const wanted = JSON.stringify(scopes.map(({ source, scopeKey }) => {
+      const { owner, scope, legacy } = quotaIdentities(source, scopeKey);
+      return [source, scopeKey, owner, scope, legacy];
+    }));
     return this.run(async () => {
       const result: CapacitySnapshot = { from, until: now, complete: false, providers: new Map(), scopedUsage: new Map(), quota: new Map() };
       const { rows } = await this.contended(client => client.execute({ sql: capacityRead, args: [wanted, from, capacityBucket(now), now, now] }));
@@ -586,7 +615,9 @@ export class RoutingHistory {
         if (typeof source !== 'string' || !ID_PATTERN.test(source)) continue;
         if (kind === 'quota') {
           const value = activeCapacityQuota(observedAt, resetAt, now);
-          if (value && isCapacityScopeKey(scope)) setCapacityScope(result.quota, source, scope, value);
+          if (value && isCapacityScopeKey(scope) && value.resetAt > (result.quota.get(source)?.get(scope)?.resetAt ?? 0)) {
+            setCapacityScope(result.quota, source, scope, value);
+          }
         } else if (kind === 'usage') {
           const value = capacityCounters(row);
           if (!value) continue;

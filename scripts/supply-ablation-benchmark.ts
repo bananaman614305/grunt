@@ -8,6 +8,8 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { codingPrompt, editCall, editTool, verifyEdit } from './coding-fixture.js';
 import { DECLARATIVE_OPENAI_INSTALL, type Registry } from '../src/registry.js';
 import { AdaptiveCapacity } from '../src/local/adaptive-capacity.js';
+import { configuredQuotaKey } from '../src/local/provider-capacity-scope.js';
+import { checkCapacityDispatch } from '../src/local/source-contract.js';
 import { observeAttemptDispatch } from '../src/local/diagnostic-types.js';
 import { Sources, SourceError, noteCapacityDispatch, type Source, type Message } from '../src/local/source.js';
 
@@ -43,10 +45,10 @@ function p90(values: number[]) {
 
 type Provider = ReturnType<typeof supply>[number] & { bucket?: number };
 
-async function run(seed: number, scenario: Scenario, providers: Provider[], adaptive: boolean, coding = false) {
+async function run(seed: number, scenario: Scenario, providers: Provider[], adaptive: boolean, coding = false, coordinated = false) {
   // A parked account must never receive traffic, including when every free route is exhausted.
   const parked = 'supply-parked';
-  const routes = coding ? [...providers, { ...providers[0]!, id: parked }] : providers;
+  const routes = coding ? [...providers, { ...providers[0]!, id: parked, bucket: -1 }] : providers;
   const registry: Registry = {
     version: 1, published: '2026-12-26',
     adapters: routes.map(({ id }) => ({
@@ -59,12 +61,15 @@ async function run(seed: number, scenario: Scenario, providers: Provider[], adap
   let now = start, dispatches = 0, http429 = 0, failed = 0, noDispatch = 0, earlyRetries = 0, recovered = 0;
   const latency: number[] = [];
   const usableBySource: Record<string, number> = {};
-  let incorrect = 0, billingFailures = 0, aliasCollisions = 0;
-  const buckets = new Map<number, { refillAt: number; last: string }>();
+  let incorrect = 0, billingFailures = 0, aliasCollisions = 0, sharedEarlyRetries = 0;
+  const buckets = new Map<number, { refillAt: number; last: string; retryAt: number }>();
   const sources: Source[] = routes.map(({ id, latencyMs, refillMs, rejectionMs, bucket }, index) => {
     const key = bucket ?? index;
-    const scope = `account:${key.toString(16).padStart(64, '0')}` as const;
-    const budget = buckets.get(key) ?? { refillAt: start, last: '' };
+    // Both routers derive their own keys from identical synthetic credentials.
+    const scope = configuredQuotaKey('/tmp', id, origin + '/v1/chat/completions', model, 'fixture-' + key,
+      coordinated ? { GRUNT_SHARED_QUOTA_ALIASES: '1' } : {});
+    if (!scope) throw new Error('Missing fixture quota key');
+    const budget = buckets.get(key) ?? { refillAt: start, last: '', retryAt: start };
     buckets.set(key, budget);
     usableBySource[id] = 0;
     let retryAt = start;
@@ -75,10 +80,14 @@ async function run(seed: number, scenario: Scenario, providers: Provider[], adap
       accountParked: () => id === parked ? 'no_credit' : undefined,
       async complete(request) {
         if (id === parked) billingFailures++;
-        if (coding) noteCapacityDispatch(scope);
+        if (coding) {
+          await checkCapacityDispatch(scope);
+          noteCapacityDispatch(scope);
+        }
         observeAttemptDispatch({ account: 'configured' });
         dispatches++;
         if (now < retryAt) earlyRetries++;
+        else if (now < budget.retryAt) sharedEarlyRetries++;
         // One token per upstream budget. Rejections never extend the refill time.
         const unavailable = scenario === 'cooldown' && now >= start + outage.from && now < start + outage.until;
         if (unavailable || now < budget.refillAt) {
@@ -88,6 +97,7 @@ async function run(seed: number, scenario: Scenario, providers: Provider[], adap
           const reset = unavailable ? start + outage.until : budget.refillAt;
           const retryAfter = Math.max(1, Math.ceil((reset - now) / 1000));
           retryAt = now + retryAfter * 1000;
+          budget.retryAt = Math.max(budget.retryAt, retryAt);
           const error = new SourceError('quota', 'Synthetic quota', retryAfter, undefined, { httpStatus: 429 });
           if (coding) error.sharedQuota = { key: scope, retryAt };
           throw error;
@@ -141,7 +151,7 @@ async function run(seed: number, scenario: Scenario, providers: Provider[], adap
     return { policy: pool.routingPolicy(), requests, usable: latency.length, usableBySource, elapsedMs,
       usablePerMinute: latency.length * 60_000 / elapsedMs,
       p90SuccessMs: p90(latency), latency,
-      dispatches, http429, failed, noDispatch, earlyRetries, recovered, incorrect, billingFailures, aliasCollisions };
+      dispatches, http429, failed, noDispatch, earlyRetries, recovered, incorrect, billingFailures, aliasCollisions, sharedEarlyRetries };
   } finally { await pool.close(); }
 }
 
@@ -188,12 +198,14 @@ type Variant = typeof variants[number];
 type Arm = Awaited<ReturnType<typeof run>>;
 type Trial = { seed: number; scenario: Scenario; variant: Variant; removed: string[]; providers: Provider[]; arm: Arm };
 
-async function referenceTrials(seeds: number[]) {
+async function referenceTrials(seeds: number[], distinct: boolean) {
   const trials: Trial[] = [];
   for (const seed of seeds) {
-    // Pair each route with a second name consuming the very same refill.
-    const providers = supply(seed).flatMap((route, bucket) => [
-      { ...route, bucket }, { ...route, id: route.id + '-alias', bucket, latencyMs: route.latencyMs + 50 }
+    // The control retains the names, route count and latencies but splits each budget.
+    const base = supply(seed);
+    const providers = base.flatMap((route, bucket) => [
+      { ...route, bucket }, { ...route, id: route.id + '-alias',
+        bucket: distinct ? bucket + base.length : bucket, latencyMs: route.latencyMs + 50 }
     ]);
     for (const scenario of scenarios) {
       const full = await run(seed, scenario, providers, false, true);
@@ -213,7 +225,7 @@ async function referenceTrials(seeds: number[]) {
 
 // Run the candidate's fixture against the pinned router in a separate process.
 // No checkout mutation or dependency installation, and no fallback to HEAD.
-function previousTrials(seeds: number[]): Trial[] {
+function previousTrials(seeds: number[], distinct: boolean): Trial[] {
   const root = fileURLToPath(new URL('../', import.meta.url));
   const cwd = mkdtempSync(join(tmpdir(), 'grunt-release-'));
   try {
@@ -226,24 +238,25 @@ function previousTrials(seeds: number[]): Trial[] {
       copyFileSync(join(root, 'scripts', name), join(cwd, 'scripts', name));
     }
     return JSON.parse(execFileSync(process.execPath, ['--import', 'tsx', 'scripts/supply-ablation-benchmark.ts',
-      '--reference', ...seeds.map(String)], { cwd, encoding: 'utf8', maxBuffer: 32 << 20 }));
+      '--reference', ...(distinct ? ['--distinct'] : []), ...seeds.map(String)], { cwd, encoding: 'utf8', maxBuffer: 32 << 20 }));
   } finally { rmSync(cwd, { force: true, recursive: true }); }
 }
 
 function aggregate(arms: Arm[]) {
-  const sum = (key: 'usable' | 'elapsedMs' | 'failed' | 'dispatches' | 'http429' | 'aliasCollisions' |
+  const sum = (key: 'usable' | 'elapsedMs' | 'failed' | 'dispatches' | 'http429' | 'aliasCollisions' | 'sharedEarlyRetries' |
     'incorrect' | 'billingFailures' | 'earlyRetries' | 'noDispatch' | 'recovered') =>
     arms.reduce((total, arm) => total + arm[key], 0);
   return { verified: sum('usable'), elapsedMs: sum('elapsedMs'), verifiedPerHour: sum('usable') * 3600000 / sum('elapsedMs'),
     p90Ms: p90(arms.flatMap(arm => arm.latency)), failed: sum('failed'), dispatches: sum('dispatches'),
-    http429: sum('http429'), aliasCollisions: sum('aliasCollisions'), incorrect: sum('incorrect'),
+    http429: sum('http429'), aliasCollisions: sum('aliasCollisions'), sharedEarlyRetries: sum('sharedEarlyRetries'), incorrect: sum('incorrect'),
     billingFailures: sum('billingFailures'), earlyRetries: sum('earlyRetries'), noDispatch: sum('noDispatch'), recovered: sum('recovered') };
 }
 
 type Totals = ReturnType<typeof aggregate>;
-export function releaseFailures(previous: Totals, candidate: Totals, scenario: Scenario) {
+export function releaseFailures(previous: Totals, candidate: Totals, scenario: Scenario, coordinated = false) {
   const failures = [];
   if (candidate.incorrect || candidate.billingFailures) failures.push('incorrect or unconfirmed free reply');
+  if (coordinated && candidate.sharedEarlyRetries) failures.push('early shared retry');
   if (candidate.earlyRetries) failures.push('early retry');
   if (scenario === 'cooldown' && (!candidate.noDispatch || !candidate.recovered)) failures.push('missing cooldown or recovery');
   if (!candidate.verified || candidate.verified < previous.verified) failures.push('lost verified tasks');
@@ -271,17 +284,17 @@ function gainLowerBound(pairs: Pair[]) {
   return gains.sort((a, b) => a - b)[49]!;
 }
 
-export async function compareRelease(seeds = developmentSeeds, adaptive = false) {
+export async function compareRelease(seeds = developmentSeeds, adaptive = false, { coordinated = false, distinct = false } = {}) {
   if (!seeds.length || new Set(seeds).size !== seeds.length) throw new Error('Expected distinct seeds');
   const pairs: Pair[] = [];
-  for (const trial of previousTrials(seeds)) {
-    pairs.push({ ...trial, candidate: await run(trial.seed, trial.scenario, trial.providers, adaptive, true) });
+  for (const trial of previousTrials(seeds, distinct)) {
+    pairs.push({ ...trial, candidate: await run(trial.seed, trial.scenario, trial.providers, adaptive, true, coordinated) });
   }
   const summary = scenarios.flatMap(scenario => variants.map(variant => {
     const subset = pairs.filter(pair => pair.scenario === scenario && pair.variant === variant);
     const previous = aggregate(subset.map(pair => pair.arm));
     const candidate = aggregate(subset.map(pair => pair.candidate));
-    const failures = releaseFailures(previous, candidate, scenario);
+    const failures = releaseFailures(previous, candidate, scenario, coordinated);
     if (scenario === 'cooldown' && subset.some(pair => !pair.candidate.noDispatch || !pair.candidate.recovered)) {
       failures.push('missing per-seed recovery');
     }
@@ -294,7 +307,7 @@ export async function compareRelease(seeds = developmentSeeds, adaptive = false)
     const pressure = summary.find(row => row.scenario === 'pressure' && row.variant === 'withoutTop')!;
     if (!(pressure.gainLower95 > 0)) blockers.push('no confirmed throughput gain without the leader');
   }
-  return { previousRevision, seeds, adaptive, confirmation, passed: !blockers.length, blockers, summary, pairs };
+  return { previousRevision, seeds, adaptive, coordinated, distinct, confirmation, passed: !blockers.length, blockers, summary, pairs };
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
@@ -305,15 +318,18 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     };
     const args = process.argv.slice(2);
     const mode = args[0]?.startsWith('--') ? args.shift() : undefined;
-    if (mode && !['--release', '--adaptive', '--reference'].includes(mode)) throw new Error('Unknown benchmark mode');
+    if (mode && !['--release', '--adaptive', '--coordinated', '--reference'].includes(mode)) throw new Error('Unknown benchmark mode');
+    const distinct = mode !== undefined && args[0] === '--distinct';
+    if (distinct) args.shift();
     const seeds = args.map(Number);
     if (seeds.some(seed => !Number.isInteger(seed) || seed < 0 || seed > 0xffffffff)) {
       throw new Error('Expected unsigned 32-bit integer seeds');
     }
     if (mode === '--reference') {
-      console.log(JSON.stringify(await referenceTrials(seeds)));
-    } else if (mode === '--release' || mode === '--adaptive') {
-      const report = await compareRelease(seeds.length ? seeds : confirmationSeeds, mode === '--adaptive');
+      console.log(JSON.stringify(await referenceTrials(seeds, distinct)));
+    } else if (mode === '--release' || mode === '--adaptive' || mode === '--coordinated') {
+      const report = await compareRelease(seeds.length ? seeds : confirmationSeeds, mode === '--adaptive',
+        { coordinated: mode === '--coordinated', distinct });
       console.log(JSON.stringify(report, (key, value) => key === 'latency' ? undefined : value, 2));
       if (!report.passed) process.exitCode = 1;
     } else {

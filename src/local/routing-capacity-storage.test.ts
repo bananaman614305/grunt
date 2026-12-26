@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process';
+import { createHmac } from 'node:crypto';
 import { chmod, mkdtemp, readFile, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -6,11 +7,13 @@ import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import { createClient } from '@libsql/client';
 import { afterEach, expect, it } from 'vitest';
+import { configuredQuotaKey } from './provider-capacity-scope.js';
 import { CAPACITY_BUCKET_MS, CAPACITY_USAGE_TTL_MS, RoutingHistory } from './routing-history.js';
 import type { CapacityScopeKey } from './routing-history.js';
 
 const now = 1_800_000_000_000;
 const account: CapacityScopeKey = `account:${'a'.repeat(64)}`;
+const allowance: CapacityScopeKey = `allowance:${'a'.repeat(64)}`;
 const alternate: CapacityScopeKey = `account:${'b'.repeat(64)}`;
 const ip: CapacityScopeKey = `ip:${'c'.repeat(64)}`;
 const source = 'first-provider';
@@ -95,6 +98,7 @@ it('preserves simultaneous observations and the longest quota hold across indepe
     const now = Number(time), history = await RoutingHistory.open(path);
     try {
       for (let i = 0; i < 16; i++) await history.recordCapacityUsage(id, {at: now, outcome:'failed', rateLimited:true, inputTokens:2, scopeKey:key}, now);
+      await history.recordCapacityQuota(id, key.replace('account:', 'allowance:'), {observedAt:now, resetAt:now + Number(reset)}, now);
       await history.recordCapacityQuota(id, key, {observedAt:now, resetAt:now + Number(reset)}, now);
     } finally { await history.close(); }
   `;
@@ -107,6 +111,12 @@ it('preserves simultaneous observations and the longest quota hold across indepe
   expect(result.providers.get(source)).toMatchObject({ attempts: 48, passed: 16, failed: 32, rateLimited: 32, inputTokens: 80, outputTokens: 16, unknownOutput: 32 });
   expect(result.scopedUsage.get(source)?.get(account)?.attempts).toBe(32);
   expect(result.quota.get(source)?.get(account)?.resetAt).toBe(now + 4000);
+  await history.recordCapacityQuota(otherSource, allowance, { observedAt: now, resetAt: now + 100 }, now);
+  const alias = await history.capacitySnapshot([{ source: otherSource, scopeKey: allowance }], CAPACITY_BUCKET_MS, now + 10);
+  expect(alias.quota.get(otherSource)?.get(allowance)?.resetAt).toBe(now + 4000);
+  expect(alias.scopedUsage.has(otherSource)).toBe(false);
+  expect((await history.capacityQuota(otherSource, allowance, now))?.resetAt).toBe(now + 4000);
+  expect(await history.capacityQuota(otherSource, allowance, now + 4000)).toBeUndefined();
 });
 
 it('bounds retained buckets and marks evicted windows incomplete across restart', async () => {
@@ -150,5 +160,38 @@ it('preserves active holds at the scope cap and reclaims expired slots atomicall
     await history.recordCapacityQuota(source, account, { observedAt: now + 100, resetAt: now + 300 }, now + 100);
     expect((await client.execute('SELECT count(*) AS count FROM routing_capacity_quota')).rows[0]?.count).toBe(2);
     expect((await history.capacitySnapshot(wanted, CAPACITY_BUCKET_MS, now + 100)).quota.get(source)?.size).toBe(2);
+  } finally { client.close(); }
+});
+
+it('interoperates with an older daemon using the original route-specific quota rows', async () => {
+  const { path, file, history } = await open();
+  const endpoint = 'https://example.com/v1/chat/completions', token = 'private-fixture-token';
+  const legacy = 'account:' + createHmac('sha256', token)
+    .update(JSON.stringify(['grunt-provider-capacity-v1', path, source, endpoint, 'model'])).digest('hex');
+  const env = { GRUNT_SHARED_QUOTA_ALIASES: '1' };
+  const key = configuredQuotaKey(path, source, endpoint, 'model', token, env)!;
+  const alias = configuredQuotaKey(path, otherSource, endpoint, 'model', token, env)!;
+  const changed = configuredQuotaKey(path, source, endpoint, 'model', token + '-rotated', env)!;
+  const client = createClient({ url: pathToFileURL(file).href });
+  try {
+    await client.execute({ sql: 'INSERT INTO routing_capacity_quota(source,scope,observedAt,resetAt) VALUES (?,?,?,?)',
+      args: [source, legacy, now, now + 2000] });
+    expect((await history.capacityQuota(source, key, now))?.resetAt).toBe(now + 2000);
+    expect(await history.capacityQuota(source, changed, now)).toBeUndefined();
+    expect(await history.capacityQuota(otherSource, alias, now)).toBeUndefined();
+    await history.recordCapacityQuota(source, key, { observedAt: now, resetAt: now + 1000 }, now);
+    const snapshot = await history.capacitySnapshot([{ source, scopeKey: key }], CAPACITY_BUCKET_MS, now);
+    expect(snapshot.quota.get(source)?.get(key)?.resetAt).toBe(now + 2000);
+    expect(await history.capacityQuota(source, key, now + 2000)).toBeUndefined();
+    await history.recordCapacityQuota(source, key, { observedAt: now, resetAt: now + 3000 }, now);
+    expect((await history.capacityQuota(otherSource, alias, now))?.resetAt).toBe(now + 3000);
+    expect((await client.execute({ sql: 'SELECT resetAt FROM routing_capacity_quota WHERE source=? AND scope=?',
+      args: [source, legacy] })).rows[0]?.resetAt).toBe(now + 3000);
+    expect(await history.capacityQuota(source, changed, now)).toBeUndefined();
+    await history.recordCapacityUsage(source, { at: now, outcome: 'passed', scopeKey: key }, now);
+    const totals = await history.capacitySnapshot([{ source, scopeKey: key }, { source: otherSource, scopeKey: alias }], CAPACITY_BUCKET_MS, now);
+    expect(totals.providers.get(source)?.attempts).toBe(1);
+    expect(totals.scopedUsage.get(source)?.get(key)?.attempts).toBe(1);
+    expect(totals.scopedUsage.has(otherSource)).toBe(false);
   } finally { client.close(); }
 });

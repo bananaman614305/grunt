@@ -395,8 +395,11 @@ difficulty following a reference. Check task correctness and cache usage before
 enabling this option in daily work.
 
 Run `pnpm exec tsx src/local/claude-context-benchmark.ts` offline to measure
-the synthetic history and verify reconstruction. This does not measure saved
-provider tokens.
+compact JSON bytes and the router’s input token estimates with projection
+on and off. The benchmark checks that short histories and unique reads stay
+intact. For repeated reads of unchanged and edited files, it resolves each
+reference and compares the full decoded history with the original. This checks
+reconstruction only. Provider token usage and model accuracy remain unmeasured.
 
 A successful `attempt.finish` can also carry content-free ending metadata, readable
 per attempt from the events and trace routes: `finishReason` (the provider's

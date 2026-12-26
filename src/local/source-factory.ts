@@ -167,7 +167,7 @@ export function configure(
     }
     const declarative = isDeclarative(id, current) || retiredMigration(id, current);
     const declarativeApp = isDeclarativeApp(id, current);
-    if (!source && declarative) source = new DeclarativeApi(id, { directory, registry: routingRegistry });
+    if (!source && declarative) source = new DeclarativeApi(id, { directory, env, registry: routingRegistry });
     if (!source && declarativeApp) source = new DeclarativeApp(id, { directory, registry: routingRegistry });
     if (!source) throw new Error(`Unknown grunt source: ${id}`);
     const synced = !knownAdapters.has(id) && (declarative || declarativeApp);

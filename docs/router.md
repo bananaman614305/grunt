@@ -421,10 +421,18 @@ an upstream inference HTTP 429 with a valid positive `Retry-After` or
 `Retry-After-Ms` can hold automatic dispatch until the deadline. The longest
 active deadline wins. The next eligible request can try again at expiry.
 
-The scope must match the installation, route, endpoint, model and credential.
-The database stores an opaque keyed digest. Status exposes no credential or
-digest. Proxy grants, ambiguous IP-wide limits, body-only hints and estimates
-from an allowance check do not establish this shared deadline. Local pacing
+By default each route ID has a separate deadline. Set
+`GRUNT_SHARED_QUOTA_ALIASES=1` in each participating process to opt into
+sharing deadlines across direct fixed-model compatible routes. This applies only
+when the installation, full inference endpoint, exact model sent upstream
+and credential all match. This also applies to fallback within the same
+request. Similar model names or a common gateway alone establish no shared
+allowance. Other scopes and usage counters remain per route. The database
+stores opaque keyed digests. The experiment also reads and writes the
+original route-specific deadline for compatibility with older processes.
+Status exposes no credential or digest. Proxy grants, ambiguous IP-wide
+limits, body-only hints and estimates from an allowance check do not
+establish this shared deadline. Local pacing
 and other existing retry rules still apply. The ledger does not reserve a
 slot or cancel requests that were already in flight.
 

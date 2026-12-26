@@ -5,26 +5,33 @@ import { afterAll, expect, it, vi } from 'vitest';
 import { DeclarativeApi } from './declarative-api.js';
 import { DelegatingSource } from './delegating-source.js';
 import { configuredQuotaKey, sharedQuotaRetryAt } from './provider-capacity-scope.js';
+import { allowanceKey } from './routing-history.js';
 import { SourceError, withCapacityDispatch } from './source-contract.js';
 import type { ModelRequest } from './source-contract.js';
 
+const env = { GRUNT_SHARED_QUOTA_ALIASES: '1' };
 const now = Date.parse('2026-12-01T10:00:00Z');
 const request: ModelRequest = { model: 'tokenharbor', messages: [{ role: 'user', content: 'Fixture' }], tools: [], cwd: '/tmp', stream: false };
 const direct = { base_url: 'https://tokenharbor.ai', token: 'fixture-private-key-1234' };
 const directory = await mkdtemp(join(tmpdir(), 'grunt-capacity-proof-'));
 afterAll(async () => { await rm(directory, { recursive: true, force: true }); });
 
-it('derives distinct opaque identities for different credential, model, route, endpoint, or install', () => {
+it('derives distinct opaque identities for different credential, model, endpoint, or install', () => {
   const endpoint = direct.base_url + '/v1/chat/completions';
-  const key = configuredQuotaKey(directory, 'route', endpoint, 'model', direct.token);
-  expect(key).toMatch(/^account:[\da-f]{64}$/);
+  const original = configuredQuotaKey(directory, 'route', endpoint, 'model', direct.token, {});
+  expect(original).toMatch(/^account:[\da-f]{64}$/);
+  expect(configuredQuotaKey(directory, 'alias', endpoint, 'model', direct.token, {})).not.toBe(original);
+  expect(configuredQuotaKey(directory, 'route', endpoint, 'model', direct.token, { GRUNT_SHARED_QUOTA_ALIASES: 'true' })).toBe(original);
+  const key = configuredQuotaKey(directory, 'route', endpoint, 'model', direct.token, env);
+  expect(key).toMatch(/^allowance:[\da-f]{64}:[\da-f]{64}$/);
+  const alias = configuredQuotaKey(directory, 'alias', endpoint, 'model', direct.token, env);
+  expect(allowanceKey(alias!)).toBe(allowanceKey(key!));
   expect(key).not.toContain(direct.token);
   expect(key).not.toContain(direct.base_url);
-  expect(configuredQuotaKey(directory + '-other', 'route', endpoint, 'model', direct.token)).not.toBe(key);
-  expect(configuredQuotaKey(directory, 'other', endpoint, 'model', direct.token)).not.toBe(key);
-  expect(configuredQuotaKey(directory, 'route', endpoint + '/other', 'model', direct.token)).not.toBe(key);
-  expect(configuredQuotaKey(directory, 'route', endpoint, 'other', direct.token)).not.toBe(key);
-  expect(configuredQuotaKey(directory, 'route', endpoint, 'model', direct.token + '-other')).not.toBe(key);
+  expect(allowanceKey(configuredQuotaKey(directory + '-other', 'route', endpoint, 'model', direct.token, env)!)).not.toBe(allowanceKey(key!));
+  expect(allowanceKey(configuredQuotaKey(directory, 'route', endpoint + '/other', 'model', direct.token, env)!)).not.toBe(allowanceKey(key!));
+  expect(allowanceKey(configuredQuotaKey(directory, 'route', endpoint, 'other', direct.token, env)!)).not.toBe(allowanceKey(key!));
+  expect(allowanceKey(configuredQuotaKey(directory, 'route', endpoint, 'model', direct.token + '-other', env)!)).not.toBe(allowanceKey(key!));
 });
 
 it.each([
@@ -58,12 +65,12 @@ it('uses the credential actually dispatched and keeps verified 429 evidence thro
     });
     return new Response('private provider reply', { status: 429, headers: { 'Retry-After': '45' } });
   });
-  const source = new DelegatingSource(new DeclarativeApi('tokenharbor', { directory, loadGrant: async () => grant, now: () => now, fetcher }));
+  const source = new DelegatingSource(new DeclarativeApi('tokenharbor', { directory, env, loadGrant: async () => grant, now: () => now, fetcher }));
   try {
     const first = await source.sharedQuotaKey?.();
     grant = { ...direct, token: 'rotated-fixture-key-5678' };
     const key = await source.sharedQuotaKey?.();
-    expect(key).toMatch(/^account:[\da-f]{64}$/);
+    expect(key).toMatch(/^allowance:[\da-f]{64}:[\da-f]{64}$/);
     expect(key).not.toBe(first);
     const failure = await withCapacityDispatch(note, () => source.complete(request, AbortSignal.timeout(1000)), check).catch((error: unknown) => error);
     expect(failure).toBeInstanceOf(SourceError);
