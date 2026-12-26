@@ -786,7 +786,12 @@ export class StickyRouter {
     return withRoutingWorkload(currentRoutingWorkload(request), () => this.route(request, signal, fallback, skipped));
   }
   private async withTask(request: ModelRequest, explicit: boolean, complete: (task: Task, cwd: string) => Promise<Completion>) {
-    const cwd = await realpath(request.cwd);
+    const cwd = await realpath(request.cwd).catch((error: NodeJS.ErrnoException) => {
+      if (error.code === 'ENOENT' || error.code === 'ENOTDIR') {
+        throw new RequestError('The working directory does not exist', { failureReason: 'request_cwd' });
+      }
+      throw error;
+    });
     const ttlMs = this.options.sessionIdleTtlMs ?? SESSION_IDLE_TTL_MS;
     const sessionId = typeof request.sessionId === 'string' && request.sessionId.trim() ? request.sessionId.trim() : undefined;
     // An explicit source selection cannot inherit an automatic binding with the
@@ -813,7 +818,12 @@ export class StickyRouter {
       task = { original: taskTurns(request).at(-1) ?? '', switched: false, busy: true, lastUsedAt: startedNow };
       this.tasks.set(key, task);
     } else {
-      if (task.busy) throw new SourceError('upstream', 'A request for this task is already running; retry when it finishes');
+      if (task.busy) {
+        const message = 'A request for this task is already running';
+        // Never invite a replay while native work from a timed-out turn is settling.
+        if (task.settling) throw new SourceError('upstream', message, undefined, undefined, { failureReason: 'task_cleanup' });
+        throw new SourceError('task_busy', message + '. Retry when it finishes', 1, undefined, { failureReason: 'task_busy' });
+      }
       task.busy = true;
       task.lastUsedAt = startedNow;
       const latestTurn = taskTurns(request).at(-1);

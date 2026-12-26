@@ -7,7 +7,7 @@ import { mkdir } from 'node:fs/promises';
 import { stateRoot } from '../brand.js';
 import { isAbsolute, join } from 'node:path';
 import { housekeeping, taskTurns } from './harness.js';
-import { PoolExhaustedError, RequestError, SourceError, answeredBy, answeredModel, completionResponseBytes, estimatedInputTokens, estimatedRequestBytes, isLocalLimitReason, messageText, needsFunctionTools, observeRequestInput } from './source-contract.js';
+import { PoolExhaustedError, RequestError, SourceError, answeredBy, answeredModel, completionResponseBytes, estimatedInputTokens, estimatedRequestBytes, messageText, needsFunctionTools, observeRequestInput } from './source-contract.js';
 import type { Completion, ModelRequest } from './source-contract.js';
 import { decodeModelSettings, object, wireCodec } from './api-codecs.js';
 import type { Frame, InferenceEndpoint, retryDisposition } from './api-codecs.js';
@@ -211,7 +211,7 @@ export function createLocalApp(sources: Sources, options: { cwd?: string; port?:
             ...(context.scoredPoolDepth === undefined ? {} : { scoredPoolDepth: context.scoredPoolDepth }),
             ...(context.sessionExhaustionMs === undefined ? {} : { sessionExhaustionMs: context.sessionExhaustionMs }),
             ...(context.responseBytes === undefined ? {} : { responseBytes: context.responseBytes }),
-            ...(context.incomplete ? { failureReason: 'length' } : context.localLimit ? { failureReason: context.localLimit } : {}) });
+            ...(context.incomplete ? { failureReason: 'length' } : context.failureReason ? { failureReason: context.failureReason } : {}) });
         };
         if (tracked) {
           const pending = c.get('streamFinished');
@@ -453,7 +453,10 @@ export function createLocalApp(sources: Sources, options: { cwd?: string; port?:
           context.poolState = err instanceof PoolExhaustedError ? err.poolState : sources.poolState();
         }
         const reason = err.diagnostics?.failureReason;
-        if (context && !signal.aborted && err.code === 'quota' && isLocalLimitReason(reason)) context.localLimit = reason;
+        if (context && !signal.aborted) {
+          if (reason) context.failureReason = reason;
+          else if (!(e instanceof SourceError)) context.failureReason = 'unexpected_error';
+        }
         return err;
       };
       const bufferedReply = (completion: Completion) => {
@@ -597,7 +600,7 @@ export function createLocalApp(sources: Sources, options: { cwd?: string; port?:
           return c.json(body, 429);
         }
         if (err.retryAfter !== undefined) c.header('Retry-After', String(Math.max(1, Math.ceil(err.retryAfter))));
-        return c.json(body, err instanceof RequestError ? 400 : err.code === 'quota' ? 429 : err.code === 'timeout' ? 504
+        return c.json(body, err instanceof RequestError ? 400 : err.code === 'quota' || err.code === 'task_busy' ? 429 : err.code === 'timeout' ? 504
           : sourceConfigurationCodes.has(err.code) ? 424 : 503);
       }
     });

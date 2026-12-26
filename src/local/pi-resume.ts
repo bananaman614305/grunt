@@ -129,6 +129,7 @@ export function formatGruntFailoverWarning(error: GruntRouteError, rawMessage?: 
       ? `Route timed out after ${duration}; failing over to next Grunt route...`
       : 'Grunt route timed out; failing over to next available route...';
   }
+  if (reason === 'task_busy' || error.code === 'task_busy') return 'Waiting for the previous request in this task to finish...';
   if (reason === 'pool_exhausted' || error.type === 'pool_exhausted'
     || reason === 'quota' || error.code === 'quota' || error.flattened === '429') {
     return 'Grunt routes busy; waiting for next available route...';

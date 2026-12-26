@@ -229,7 +229,7 @@ export function retryDisposition(err: SourceError, request: ModelRequest) {
   const pool = err instanceof PoolExhaustedError;
   const reason = err.retryReason ?? (pool && err.terminal ? 'pool_exhausted' : err.code);
   const retryable = !(err instanceof RequestError) && err.replay !== 'unsafe'
-    && (pool || reason === 'quota' || reason === 'recovery_timeout');
+    && (pool || reason === 'quota' || reason === 'task_busy' || reason === 'recovery_timeout');
   return {
     retryable, reason,
     ...(err.retryAfter !== undefined ? { retry_after_ms: Math.ceil(err.retryAfter * 1000) } : {}),

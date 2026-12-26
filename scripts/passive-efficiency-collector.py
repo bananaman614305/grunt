@@ -23,7 +23,7 @@ TYPES = {
     'request.input', 'request.phase', 'attempt.progress', 'attempt.queue', 'attempt.dequeue', 'attempt.dispatch',
 }
 OUTCOMES = {'passed', 'failed', 'cancelled', 'skipped'}
-ERRORS = {'not_installed', 'logged_out', 'quota', 'timeout', 'upstream', 'refused', 'cancelled'}
+ERRORS = {'not_installed', 'logged_out', 'quota', 'timeout', 'upstream', 'refused', 'cancelled', 'task_busy'}
 STAGES = {'task', 'queue', 'setup', 'tool', 'verification', 'collection', 'capture'}
 DISPOSITIONS = {'fresh', 'reused', 'deduplicated'}
 FAILURES = {
@@ -32,7 +32,7 @@ FAILURES = {
     'completion_model', 'completion_billing', 'completion_usage', 'completion_attestation', 'completion_protocol',
     'stream_read', 'stream_format', 'stream_incomplete', 'stream_cleanup',
     'turn_limit', 'token_limit', 'price_limit', 'deadline', 'terminated', 'length', 'refusal',
-    'local_pacing', 'local_busy',
+    'local_pacing', 'local_busy', 'task_busy', 'task_cleanup', 'request_cwd', 'unexpected_error',
 }
 PROVIDERS = {
     'codex', 'opencode', 'kilo', 'nvidia', 'zro', 'tokenharbor', 'runcrate',

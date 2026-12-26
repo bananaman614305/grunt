@@ -88,7 +88,7 @@ export function isOwnerActionError(error: unknown): boolean {
 export function setupFailureReason(error: unknown): string {
   if (error instanceof SetupRefusal) return error.reason;
   if (error instanceof SourceError) {
-    return { quota: 'quota exhausted', refused: 'provider refused', logged_out: 'sign-in required',
+    return { quota: 'quota exhausted', task_busy: 'task already running', refused: 'provider refused', logged_out: 'sign-in required',
       not_installed: 'required software unavailable', timeout: 'timed out', cancelled: 'cancelled', upstream: 'provider request failed' }[error.code];
   }
   if (!(error instanceof Error)) return 'setup failed';
