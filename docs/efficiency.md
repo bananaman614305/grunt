@@ -128,6 +128,22 @@ an explicit missing-usage count. The throughput denominator is elapsed virtual
 time, including the quota reset, with overlap counted once per arm. The report
 also records server handoff and synthetic client receipt timings separately.
 
+Each trial uses a local coding fixture with known candidate implementations.
+The verifier matches the returned edit to trusted code and runs independent
+checks, including edge cases. It never evaluates arbitrary response text.
+The replay counts a verified task once by trial ID and includes the usage of
+all attempts, including failed work. The numerator is verified tasks times
+one million. The denominator is all input tokens, including cached input.
+Cache and output totals appear separately. Compare the rate alongside
+`verifiedPerElapsedHour` and the fraction of tasks verified.
+
+A known pre-processing rejection in the simulator can count as zero. Missing
+usage stays unknown. In that case `verifiedPerMillionInput` is null, and
+`estimatedVerifiedPerMillionInput` appears only if every unknown input has an
+estimate. Check `efficiencyComparable` before comparing arms. A single
+synthetic task across many schedules measures routing behavior, with limited
+evidence about engineering productivity.
+
 The replay uses an in-process HTTP app and synthetic upstream streams. Its
 latencies, throughput and token counts describe only the fixtures. Use
 `benchmark:workload --baseline` or `benchmark:efficiency --replay --baseline`

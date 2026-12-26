@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
-import { COMPETENCY_SUITE, buildSandboxBwrapArgs, parseRetryAfterMs, qualifyToolRoute, runVirtualTestCode, verdictExitCode } from '../../scripts/qualify-tool-route.mjs';
+import { COMPETENCY_SUITE, buildSandboxBwrapArgs, compareFallbackWindows, parseRetryAfterMs, qualifyFallbacks, qualifyToolRoute, runVirtualTestCode, verdictExitCode } from '../../scripts/qualify-tool-route.mjs';
 
 interface ProbeRequest {
   messages: {
@@ -713,6 +713,7 @@ describe('qualify-tool-route coding competency suite', () => {
       {
         name: 'l1-single-file',
         verdict: 'fail',
+        ...(l1 === 'exhaust-mixed-valid-read-invalid-edit' ? { usableToolCalls: 8, firstUsefulToolMs: expect.any(Number) } : {}),
         turns: 8,
         failure: 'Exceeded turn budget without completing task',
         errorKind: 'model'
@@ -1295,6 +1296,159 @@ describe('native round-trip diagnostic', () => {
     expect(fetcher).toHaveBeenCalledTimes(1);
     expect(report.verdict).toBe('inconclusive');
     expect(report.turns[0]).toMatchObject({ httpStatus: 429, stage: 'call', passed: false });
+    expect(JSON.stringify(report)).not.toContain('private');
+  });
+});
+
+describe('reviewed fallback windows', () => {
+  const baseUrl = 'http://127.0.0.1:8788/v1';
+  const now = () => 1_000_000;
+  const leader = { source: 'primary', gateway: 'a' };
+  const route = { source: 'first', gateway: 'b', model: 'reviewed', zeroCost: true, validUntil: now() + 60_000 };
+  const second = { ...route, source: 'second' };
+  const ready = { model: route.model, state: 'ready', active: 0, routable: true, supportsFunctionTools: true, toolRoutable: true };
+  const plan = { leader, routes: [route] };
+  const options = { baseUrl, plan, now, execute: true };
+  function daemon({ status = (_count: number) => ({}), fault = '', coding = fixture() } = {}) {
+    const posted: string[] = [];
+    const fetcher = async (url: string, init?: RequestInit) => {
+      if (url === baseUrl + '/status') return Response.json({ version: 1, updatedAt: now(), sources: [
+        { id: 'primary', ...ready, retryAt: now() + 10_000 },
+        { id: 'first', ...ready, ...status(posted.length) }, { id: 'second', ...ready }
+      ] });
+      const request = JSON.parse(String(init?.body));
+      posted.push(request.model);
+      if (fault === 'limit') return Response.json({ error: { code: 'private' } }, { status: 429 });
+      const native = request.tools[0].function.name === 'lookup_order';
+      const response = native
+        ? request.messages.length === 1
+          ? reply({ tool_calls: [{ index: 0, id: 'one', type: 'function', function: {
+            name: 'lookup_order', arguments: JSON.stringify({ order_id: request.messages[0].content.match(/order ([a-f0-9]+)/)[1] })
+          } }] }, 'tool_calls')
+          : reply({ content: JSON.parse(request.messages[2].content).tracking_number })
+        : await coding.fetcher(url, init);
+      if (fault !== 'missing' || native) response.headers.set('x-grunt-model', fault === 'rotate' ? 'unexpected' : route.model);
+      response.headers.set('x-grunt-source', request.model);
+      response.headers.set('x-grunt-adapter-sha256', (!native && fault === 'change' ? 'b' : 'a').repeat(64));
+      return response;
+    };
+    return { fetcher, posted, coding };
+  }
+
+  it('previews eligible routes without sending inference and treats missing dependencies as unknown', async () => {
+    const { fetcher, posted } = daemon();
+    const report = await qualifyFallbacks({ baseUrl, plan, now, fetcher });
+    expect(report).toMatchObject({ execute: false, verdict: 'inconclusive', redundancyCredit: 0,
+      results: [{ dependencies: [{ source: 'primary', shared: [], unknown: ['account', 'quota'] }] }] });
+    expect(posted).toEqual([]);
+  });
+
+  it.each(['reviewed', 'unlisted', 'changed'])('requires the exact reviewed fixed-route alias (%s)', async mode => {
+    const alias = 'deepseek-v4.1-flash';
+    const target = { ...route, source: 'tokenharbor', model: 'deepseek-v4.1-flash:free',
+      servedModel: mode === 'unlisted' ? 'unknown-model' : alias };
+    const fixtureDaemon = daemon();
+    const fetcher = async (url: string, init?: RequestInit) => {
+      if (url.endsWith('/status')) return Response.json({ version: 1, updatedAt: now(), sources: [
+        { id: target.source, ...ready, model: target.model }
+      ] });
+      const response = await fixtureDaemon.fetcher(url, init);
+      response.headers.set('x-grunt-model', mode === 'changed' && fixtureDaemon.posted.length > 1 ? target.model : alias);
+      return response;
+    };
+    const result = await qualifyFallbacks({ ...options, plan: { leader, routes: [target] }, fetcher });
+    if (mode === 'reviewed') expect(result.results[0]).toMatchObject({ model: alias, verifiedTasks: 3, verdict: 'pass' });
+    if (mode === 'unlisted') expect(result.results[0]).toMatchObject({ blocked: 'served-model-unconfirmed', requests: 0 });
+    if (mode === 'changed') expect(result.results[0]).toMatchObject({ verdict: 'fail', requests: 2 });
+  });
+
+  it('executes both pinned suites, spaces every request, and only counts hidden successes', async () => {
+    const { fetcher, posted, coding } = daemon();
+    const sleep = vi.fn(noSleep);
+    const report = await qualifyFallbacks({ ...options, fetcher, cooldownMs: 2000, sleep });
+    expect(report).toMatchObject({ verdict: 'pass', redundancyCredit: 0, results: [{
+      verifiedTasks: 3, model: 'reviewed', adapterSha256: 'a'.repeat(64),
+      native: { usableToolCalls: 1 }, leaderStates: [{ state: 'hold' }]
+    }] });
+    expect(report.results[0].coding.tasks.every(task => task.usableToolCalls > 0 && task.firstUsefulToolMs >= 0)).toBe(true);
+    expect(posted.every(id => id === 'first')).toBe(true);
+    expect(coding.requests.every(req => !/read_file|apply_edit|run_tests|bail:/.test(req.messages[0].content))).toBe(true);
+    expect(sleep).toHaveBeenCalledTimes(posted.length - 1);
+    expect(JSON.stringify(report)).not.toMatch(/tracking_number|mergeRanges/);
+  });
+
+  it('compares separate windows without awarding redundancy or mixing changed models', async () => {
+    const { fetcher } = daemon();
+    const run = await qualifyFallbacks({ ...options, fetcher });
+    const first = { ...run, startedAt: 10, endedAt: 20 };
+    const again = { ...run, startedAt: 30, endedAt: 40 };
+    const changed = { ...run, startedAt: 50, endedAt: 60, results: [{ ...run.results[0], model: 'new',
+      dependencies: [{ source: 'primary', shared: [], unknown: [] }], leaderStates: [{ at: 52, state: 'ready' }] }] };
+    const alias = { ...run, startedAt: 70, endedAt: 80, results: [{ ...run.results[0],
+      dependencies: [{ source: 'primary', shared: ['quota'], unknown: [] }] }] };
+    expect(() => compareFallbackWindows([first, first])).toThrow('non-overlapping');
+    expect(compareFallbackWindows([again, first, changed, alias])).toMatchObject({
+      windows: 4, redundancyCredit: 0, results: [
+        { passes: 3, passesDuringLeaderHold: 3, verifiedTasks: 9, scopeWindows: { unknown: 2, shared: 1, declaredDistinct: 0 } },
+        { passes: 1, passesDuringLeaderHold: 0, scopeWindows: { declaredDistinct: 1 } }
+      ]
+    });
+  });
+
+  it('counts completed tasks before a hidden failure and sanitizes the evidence', async () => {
+    const { fetcher } = daemon({ coding: fixture({ l2: 'fails-hidden-shared-keys' }) });
+    const report = await qualifyFallbacks({ ...options, fetcher });
+    expect(report).toMatchObject({ verdict: 'fail', results: [{ verifiedTasks: 1, coding: { verdict: 'fail' } }] });
+    expect(JSON.stringify(report)).not.toContain('Hidden specification');
+  });
+
+  it.each([
+    [{ zeroCost: false }, {}, 'free-review-required'],
+    [{ validUntil: now() }, {}, 'free-review-required'],
+    [{ model: 'other' }, {}, 'model-unconfirmed'],
+    [{ gateway: 'a' }, {}, 'shared-hold'],
+    [{}, { retryAt: now() + 1 }, 'hold'],
+    [{}, { toolRetryAt: now() + 1 }, 'hold'],
+    [{}, { toolRoutable: false }, 'unavailable']
+  ] as const)('skips a blocked route %j %j', async (changes, row, blocked) => {
+    const { fetcher, posted } = daemon({ status: () => row });
+    const report = await qualifyFallbacks({ ...options, plan: { leader, routes: [{ ...route, ...changes }] }, fetcher });
+    expect(report.results[0].blocked).toBe(blocked);
+    expect(posted).toEqual([]);
+  });
+
+  it('checks status again after native success and stops at a fresh hold', async () => {
+    const { fetcher, posted } = daemon({ status: count => count === 2 ? { toolRetryAt: now() + 1 } : {} });
+    const report = await qualifyFallbacks({ ...options, fetcher });
+    expect(report.results[0]).toMatchObject({ blocked: 'hold', verdict: 'inconclusive', native: { verdict: 'pass' } });
+    expect(posted).toHaveLength(2);
+  });
+
+  it.each([['rotate', 1, 'unexpected-model'], ['change', 3, 'adapter-changed'], ['missing', 3, 'missing-model']] as const)('stops immediately on %s', async (fault, count, reason) => {
+    const { fetcher, posted } = daemon({ fault });
+    const report = await qualifyFallbacks({ ...options, fetcher });
+    expect(report.verdict).toBe('fail');
+    expect(posted).toHaveLength(count);
+    expect((report.results[0].coding ?? report.results[0].native).reason).toBe(reason);
+  });
+
+  it('observes two rate limits on disjoint declared scopes without assuming independence', async () => {
+    const { fetcher, posted } = daemon({ fault: 'limit' });
+    const routes = [route, { ...second, gateway: 'c' }];
+    const report = await qualifyFallbacks({ ...options, plan: { leader, routes }, fetcher });
+    expect(posted).toEqual(['first', 'second']);
+    expect(report.results[0].native.reason).toBe('provider-error');
+    expect(compareFallbackWindows([{ ...report, endedAt: now() + 1 }]).results).toMatchObject([
+      { sameWindowFailures: 1, http429: 1 }, { sameWindowFailures: 1, http429: 1 }
+    ]);
+  });
+
+  it('never retries a 429 through an alias and continues checking other alternatives', async () => {
+    const { fetcher, posted } = daemon({ fault: 'limit' });
+    const routes = [route, second, { ...route, source: 'third', gateway: 'c' }];
+    const report = await qualifyFallbacks({ ...options, plan: { leader, routes }, fetcher });
+    expect(report.results).toMatchObject([{ http429: 1 }, { blocked: 'shared-hold' }, { blocked: 'unconfigured' }]);
+    expect(posted).toEqual(['first']);
     expect(JSON.stringify(report)).not.toContain('private');
   });
 });

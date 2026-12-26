@@ -13,6 +13,8 @@ import { RegistrySource } from '../src/local/registry-source.js';
 import { RoutingHistory } from '../src/local/routing-history.js';
 import { emitStreamReasoning, emitStreamText, estimatedInputTokens, SourceError, Sources } from '../src/local/source.js';
 import type { Source } from '../src/local/source.js';
+import { codingPrompt, editCall, editTool as tool, patch, readEdit, verifyEdit, verifyPatch, wrongPatch } from './coding-fixture.js';
+import { verifiedWork } from './verified-work.js';
 
 export const benchmarkEpoch = Date.UTC(2026, 11, 26, 12);
 export const primary = 'benchmark-a';
@@ -21,11 +23,6 @@ export const excluded = ['benchmark-unscored', 'benchmark-inactive', 'benchmark-
 const providerModel = 'benchmark-model';
 const quotaSeconds = 75;
 const clientModel = 'grunt';
-const tool = { type: 'function', function: { name: 'read_fixture', parameters: {
-  type: 'object', additionalProperties: false, properties: { path: { type: 'string' } }, required: ['path']
-} } };
-const call = (arguments_: string) => ({ index: 0, id: 'call_fixture', type: 'function', function: { name: 'read_fixture', arguments: arguments_ } });
-
 const registry: Registry = {
   version: 1, published: '2026-12-26', adapters: [primary, secondary, ...excluded].map(id => ({
     id, kind: 'model', modalities: ['text'], install: DECLARATIVE_OPENAI_INSTALL, signup: 'https://benchmark.invalid/signup',
@@ -41,12 +38,12 @@ const registry: Registry = {
 interface Task {
   id: string;
   context: 4 | 32 | 96;
-  expected: '42' | 'tool';
+  expected: 'patch' | 'tool';
   session?: string;
   stream?: true;
   cancel?: true;
 }
-const task = (id: string, context: Task['context'] = 4, extra: Partial<Task> = {}): Task => ({ id, context, expected: '42', ...extra });
+const task = (id: string, context: Task['context'] = 4, extra: Partial<Task> = {}): Task => ({ id, context, expected: 'patch', ...extra });
 const cold = task('cold-4k', 4, { session: 'sticky' });
 const bound = task('warm-pinned-32k', 32, { session: 'sticky' });
 const wide = task('wide-96k', 96);
@@ -63,7 +60,7 @@ const cancellation = task('cancel-before-output', 4, { stream: true, cancel: tru
 const wrong = task('wrong-answer');
 
 interface DrawState { id: string; random: () => number; draws: number; described: string[] }
-interface Dispatch { task: string; source: string; atMs: number; inputTokens: number }
+interface Dispatch { task: string; source: string; atMs: number; estimatedInputTokens: number; rejectedBeforeProcessing: boolean }
 export interface BenchmarkClock {
   /** Leave virtual time fixed while in-process HTTP and filesystem work settles. */
   flush: () => Promise<void>;
@@ -121,27 +118,29 @@ function fakeTransport(id: string, log: Dispatch[], probes: string[], draw: Asyn
       const state = draw.getStore();
       if (!state || request.model !== clientModel) throw new Error('Unmatched synthetic request');
       const inputTokens = estimatedInputTokens(request);
-      log.push({ task: state.id, source: id, atMs: Date.now() - epoch, inputTokens });
+      const dispatch = { task: state.id, source: id, atMs: Date.now() - epoch, estimatedInputTokens: inputTokens, rejectedBeforeProcessing: false };
+      log.push(dispatch);
       observeAttemptDispatch({ model: providerModel, account: 'configured' });
       providerLiveness()?.awaitAcceptance();
       await wait(100, signal);
       if (state.id === quota.id && id === primary) {
+        dispatch.rejectedBeforeProcessing = true;
         throw new SourceError('quota', 'Synthetic provider quota', quotaSeconds);
       }
-      const usage = { prompt_tokens: inputTokens, completion_tokens: request.tools.length ? 18 : 6 };
+      const usage = { prompt_tokens: inputTokens, prompt_tokens_details: { cached_tokens: state.id === bound.id ? 2048 : 0 }, completion_tokens: request.tools.length ? 32 : 16 };
       const reasoning = { after: 100, frame: frame({ reasoning_content: 'Synthetic reasoning' }) } as const;
       const latency = id === primary ? 32_000 : 1_500;
       let steps: Step[];
       if (state.id === partialTool.id) {
         steps = [reasoning, { after: 100, frame: frame({ content: 'Let me check the fixture.' }) },
-          { after: 200, frame: frame({ tool_calls: [call('{"path":')] }) }];
+          { after: 200, frame: frame({ tool_calls: [{ ...editCall, index: 0, function: { ...editCall.function, arguments: editCall.function.arguments.slice(0, 8) } }] }) }];
         if (id === primary && !repaired) steps.push({ after: 250, frame: frame({}, 'tool_calls') }, { after: 10, frame: '[DONE]' });
-        else steps.push({ after: 250, frame: frame({ tool_calls: [{ index: 0, function: { arguments: '"fixture.json"}' } }] }, 'tool_calls', usage) },
+        else steps.push({ after: 250, frame: frame({ tool_calls: [{ index: 0, function: { arguments: editCall.function.arguments.slice(8) } }] }, 'tool_calls', usage) },
           { after: 10, frame: '[DONE]' });
       } else if (state.id === committed.id) {
         steps = [reasoning, { after: 300, frame: frame({ content: 'Partial answer' }) }, { after: 200, drop: true }];
       } else {
-        const content = state.id === wrong.id ? '41' : '42';
+        const content = state.id === wrong.id ? wrongPatch : patch;
         const finishAfter = state.id === bound.id && id === primary ? 31_000 : 300;
         steps = [reasoning, { after: latency, frame: frame({ content }) },
           { after: finishAfter, frame: frame({}, 'stop', usage) }, { after: 10, frame: '[DONE]' }];
@@ -187,29 +186,15 @@ function clientReader(started: number) {
       result.finished = true;
       if (calls.size === 1) {
         result.tool = { function: calls.values().next().value! };
-        if (validRead(result.tool)) result.firstToolMs ??= performance.now() - started;
+        if (readEdit(result.tool) !== null) result.firstToolMs ??= performance.now() - started;
       }
     }
   };
   return { receive, result };
 }
 
-function validRead(toolCall: WireCall | undefined) {
-  if (toolCall?.function?.name !== 'read_fixture') return false;
-  try {
-    const args = JSON.parse(toolCall.function.arguments ?? '') as Record<string, unknown>;
-    return Object.keys(args).length === 1 && typeof args.path === 'string';
-  } catch { return false; }
-}
-
 function verify(input: Task, reply: ClientReply) {
-  if (!reply.finished) return false;
-  if (input.expected !== 'tool') return reply.text.trim() === input.expected;
-  if (reply.firstToolMs === null) return false;
-  const { path } = JSON.parse(reply.tool!.function!.arguments!) as { path: string };
-  // Run the delivered call against task-owned fixtures and independently check its result.
-  const filesystem = new Map([['fixture.json', 6 * 7], ['decoy.json', 6 * 8]]);
-  return filesystem.get(path) === 42;
+  return reply.finished && (input.expected === 'tool' ? verifyEdit(reply.tool) : verifyPatch(reply.text));
 }
 
 async function readSse(response: Response, receive: (value: WireReply) => void) {
@@ -247,7 +232,7 @@ function requestTask(app: ReturnType<typeof createLocalApp>, input: Task, draw: 
         method: 'POST', signal: controller.signal,
         headers: { 'content-type': 'application/json', 'x-grunt-context': 'private', ...(input.session ? { 'x-session-id': input.session } : {}) },
         body: JSON.stringify({ model: clientModel, stream: input.stream ?? false, max_tokens: 96,
-          messages: [{ role: 'user', content: `${input.expected === 'tool' ? 'Read the fixture.' : 'Compute 6 multiplied by 7.'}\n${'x '.repeat(input.context * 1_500)}` }],
+          messages: [{ role: 'user', content: `${codingPrompt}${input.expected === 'tool' ? '' : ' Return only the replacement function.'}\n${'x '.repeat(input.context * 1_500)}` }],
           ...(input.expected === 'tool' ? { tools: [tool], tool_choice: 'required' } : {}) })
       });
       status = response.status;
@@ -258,7 +243,7 @@ function requestTask(app: ReturnType<typeof createLocalApp>, input: Task, draw: 
       if (!controller.signal.aborted) throw error;
     }
     return {
-      task: input.id, contextK: input.context, status, cancelled: controller.signal.aborted,
+      trialId: `${seed}/${input.id}`, task: input.id, contextK: input.context, status, cancelled: controller.signal.aborted,
       verified: !controller.signal.aborted && status === 200 && verify(input, result),
       firstTextMs: result.firstTextMs, firstToolMs: result.firstToolMs, elapsedMs: performance.now() - started,
       draws: state.draws, posteriorCandidates: state.described
@@ -374,9 +359,19 @@ async function runArm(clock: BenchmarkClock, seed: number, arm: 'fixed' | 'full'
     const observation = await (await runtime.app.request('http://127.0.0.1:8788/v1/observe?limit=100')).json() as Observation;
     const results = requests.map(({ request, result }) => {
       const observed = observation.completed.find(entry => entry.id === request.requestId());
-      const attempts = observed?.attempts.map(attempt => ({ source: attempt.provider, durationMs: attempt.durationMs, outcome: attempt.outcome,
-        errorCode: attempt.errorCode, failureReason: attempt.failureReason, inputTokens: attempt.tokens.input, outputTokens: attempt.tokens.output })) ?? [];
-      return { ...result, firstUsableMs: [result.firstTextMs, result.firstToolMs].reduce<number | null>((a, b) => a === null ? b : b === null ? a : Math.min(a, b), null),
+      const sent = dispatch.filter(entry => entry.task === result.task);
+      const remaining = [...(observed?.attempts ?? [])];
+      const attempts = sent.map(entry => {
+        const index = remaining.findIndex(row => row.provider === entry.source);
+        const attempt = index === -1 ? undefined : remaining.splice(index, 1)[0];
+        return { source: entry.source, durationMs: attempt?.durationMs, outcome: attempt?.outcome,
+          errorCode: attempt?.errorCode, failureReason: attempt?.failureReason,
+          inputTokens: attempt?.tokens.input ?? null, cachedInputTokens: attempt?.tokens.cachedInput ?? null,
+          outputTokens: attempt?.tokens.output ?? null, estimatedInputTokens: entry.estimatedInputTokens,
+          rejectedBeforeProcessing: entry.rejectedBeforeProcessing };
+      });
+      const usage = verifiedWork([{ ...result, attempts }], result.elapsedMs);
+      return { ...result, usage, firstUsableMs: [result.firstTextMs, result.firstToolMs].reduce<number | null>((a, b) => a === null ? b : b === null ? a : Math.min(a, b), null),
         serverFirstUsableMs: observed?.firstUsableOutputMs ?? null, serverFirstTextMs: observed?.firstTextMs ?? null,
         serverFirstToolMs: observed?.firstToolMs ?? null, outputDelivery: observed?.outputDelivery ?? null, errorCode: observed?.errorCode ?? null,
         skips: observed?.routeDecisions.filter(entry => entry.decision === 'skipped').map(entry => ({ source: entry.route, reason: entry.reason })) ?? [], attempts };
@@ -404,10 +399,8 @@ function summarize(runs: Run[]) {
   const latencies = passed.flatMap(task => task.firstUsableMs === null ? [] : [task.firstUsableMs]).sort((a, b) => a - b);
   const p = (fraction: number) => latencies[Math.ceil(fraction * latencies.length) - 1] ?? null;
   const elapsedMs = sum(runs.map(run => run.elapsedMs)), activeMs = sum(runs.map(run => run.activeMs));
-  const inputTokens = sum(attempts.map(attempt => attempt.inputTokens ?? 0));
-  const outputTokens = sum(attempts.map(attempt => attempt.outputTokens ?? 0));
-  return { tasks: tasks.length, verified: passed.length, failures: tasks.length - passed.length,
-    cancelled: tasks.filter(task => task.cancelled).length, elapsedMs, activeMs, verifiedPerElapsedHour: passed.length * 3_600_000 / elapsedMs,
+  const usage = verifiedWork(tasks, elapsedMs);
+  return { ...usage, cancelled: tasks.filter(task => task.cancelled).length, activeMs,
     verifiedByMs: Object.fromEntries([30_000, 60_000, 120_000].map(ms => [ms, passed.filter(task => task.elapsedMs <= ms).length / tasks.length])),
     p50VerifiedUsableMs: p(.5), p95VerifiedUsableMs: p(.95), missingClientOutput: tasks.filter(task => task.firstUsableMs === null).length,
     missingServerOutput: tasks.filter(task => task.serverFirstUsableMs === null).length,
@@ -415,17 +408,18 @@ function summarize(runs: Run[]) {
     failedAttemptMs: sum(attempts.filter(attempt => attempt.outcome === 'failed').map(attempt => attempt.durationMs ?? 0)),
     cancelledAttemptMs: sum(attempts.filter(attempt => attempt.outcome === 'cancelled').map(attempt => attempt.durationMs ?? 0)),
     attempts: transportAttempts, retries: sum(tasks.map(task => Math.max(0, task.attempts.length - 1))),
-    inputTokens, outputTokens, observedTokensPerVerifiedTask: passed.length ? (inputTokens + outputTokens) / passed.length : null,
-    missingInputUsage: transportAttempts - attempts.filter(attempt => attempt.inputTokens !== null).length,
-    missingOutputUsage: transportAttempts - attempts.filter(attempt => attempt.outputTokens !== null).length };
+    observedTokensPerVerifiedTask: passed.length ? (usage.observedInputTokens + usage.observedOutputTokens) / passed.length : null };
 }
 
 export async function replayProductionRouting(clock: BenchmarkClock, seeds = [17, 291, 4099], options: { repairedPartial?: boolean } = {}) {
+  if (new Set(seeds).size !== seeds.length) throw new Error('Duplicate trial seed');
   const trials = [];
   for (const seed of seeds) trials.push({ seed,
     fixed: await runArm(clock, seed, 'fixed', options.repairedPartial ?? false),
     full: await runArm(clock, seed, 'full', options.repairedPartial ?? false) });
-  return { version: 1, mode: 'offline-production-routing', model: clientModel, node: process.version, fixtureRegistryPublished: registry.published, trials,
-    fixed: summarize(trials.map(trial => trial.fixed)), full: summarize(trials.map(trial => trial.full)),
-    measured: 'Virtual elapsed time includes the quota reset. Concurrent tasks share the same elapsed window. Output is timed at the synthetic HTTP client. Verification checks the completed reply or an executed fixture tool.' };
+  const fixed = summarize(trials.map(trial => trial.fixed)), full = summarize(trials.map(trial => trial.full));
+  return { version: 2, mode: 'offline-production-routing', model: clientModel, node: process.version, fixtureRegistryPublished: registry.published, trials,
+    fixed, full,
+    efficiencyComparable: fixed.verifiedPerMillionInput !== null && full.verifiedPerMillionInput !== null,
+    measured: 'Virtual elapsed time includes the quota reset. Concurrent tasks share the same elapsed window. Output is timed at the synthetic HTTP client. Hidden tests run on the delivered replacement function. Synthetic usage uses request size estimates. Only simulated pre-processing refusals count as unreported zero. Missing usage precludes a definitive efficiency comparison.' };
 }

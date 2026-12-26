@@ -374,6 +374,30 @@ or native output.
 Source/model labels do not establish a physical-model attestation. Unknown token
 usage stays absent and is counted separately from known zero usage.
 
+#### Repeated Claude Code reads
+
+For Claude Code requests to the messages endpoint, the local diagnostics
+journal can record counts and sizes of repeated text tool results. The
+`request.start` composition reports `repeatedTextResults`, `repeatedTextBytes`,
+`eligibleReadResults`, `eligibleReadBytesSaved` and `projectedReadBytesSaved`.
+The first byte count measures repeated UTF-8 text. The savings fields compare
+compact JSON representations. Original composition totals describe the incoming
+request. No duplicate lookup table persists across requests.
+
+Set `GRUNT_CLAUDE_CONTEXT=project` at daemon startup to replace eligible
+duplicate results with references to a visible earlier tool call. Leave it
+unset for measurement only. A matching Read requires the same input and exact
+text, at least 4 KiB per result and 64 KiB of plain tool text across the request.
+The four latest result turns, errors, images, receipts and cached prefixes
+stay intact. Automatic cache control or ambiguous IDs disable replacement.
+The original client transcript stays intact. A model may still have more
+difficulty following a reference. Check task correctness and cache usage before
+enabling this option in daily work.
+
+Run `pnpm exec tsx src/local/claude-context-benchmark.ts` offline to measure
+the synthetic history and verify reconstruction. This does not measure saved
+provider tokens.
+
 A successful `attempt.finish` can also carry content-free ending metadata, readable
 per attempt from the events and trace routes: `finishReason` (the provider's
 finish_reason mapped to `stop`, `length`, `tool_calls`, `content_filter`,

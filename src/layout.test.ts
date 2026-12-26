@@ -38,6 +38,8 @@ it("tracks only the local app, packaged skill, proof adapters, static site, regi
   files.add("scripts/shared-outage-benchmark.ts");
   files.add("scripts/shadow-routing-benchmark.ts");
   files.add("scripts/supply-ablation-benchmark.ts");
+  files.add("scripts/verified-work.ts");
+  files.add("scripts/coding-fixture.ts");
   files.add("scripts/provider_metrics.py");
   files.add("scripts/test_provider_metrics.py");
   files.add("skills/grunt-status/SKILL.md");

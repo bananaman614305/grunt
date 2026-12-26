@@ -236,11 +236,56 @@ Grunt uses one simple, failure-only switching model for automatic (`model: "grun
 
   To check an individual fallback, run
   `node scripts/qualify-tool-route.mjs --native-check --source <configured-source-id>`.
-  Run it separately for each alternative. The diagnostic sends a synthetic
+  The diagnostic sends a synthetic
   order lookup and verifies that the final reply includes the tracking number
   returned by the tool. Each turn gets one attempt and must attest the same
   source, model and adapter fingerprint. The report omits request and response
   content. A pass leaves `qualified` false and does not change model admission.
+
+  To preview several alternatives against the local daemon, run
+  `node scripts/qualify-tool-route.mjs --fallback-plan plan.json`. The preview
+  reads only `/v1/status`. Use a plan like this with your own reviewed routes.
+
+  ```json
+  {
+    "leader": { "source": "primary", "gateway": "a" },
+    "routes": [
+      { "source": "alternative", "model": "example:free", "gateway": "b",
+        "zeroCost": true, "validUntil": 0 }
+    ]
+  }
+  ```
+
+  Check the current offer and account terms before setting `zeroCost` to true
+  and replacing the expired example with a review deadline in Unix milliseconds.
+  Status alone cannot establish free access. Use matching opaque labels for
+  known shared `account`, `gateway` or `quota` scopes. Omit unknown scopes.
+  Keep credentials and personal information out of plans. For rotations, review
+  the free-only policy of the whole route and name the expected catalog model.
+  If a fixed free selector returns a different model name, add `servedModel`
+  with the exact reviewed alias from that route's `servedModelAliases`. This
+  keeps the catalog selector check and pins the same alias for every turn.
+  The served model is attested only after dispatch. Any mismatch ends the check.
+
+  Add `--execute` for one observation window. Every request checks fresh
+  eligibility and holds. Each turn gets one attempt. A known shared hold
+  blocks aliases. Use `--cooldown-seconds` to space requests across suites
+  and routes. Only a native pass starts coding-v1, which must retain the
+  same model and adapter. The report counts completed tasks after hidden tests,
+  HTTP 429 responses and usable calls (valid reads, edits and target test runs).
+  It records the delay to the first such call per task. Exit 0 requires all
+  three tasks on every route. Previews and skipped runs exit 2 unless another
+  route failed, which exits 1. No registry entry changes.
+
+  Save the JSON from separate executions and run
+  `node scripts/qualify-tool-route.mjs --compare-windows first.json second.json`.
+  Overlapping windows are rejected. The comparison groups attempts by leader,
+  source, served model and adapter fingerprint. It counts passes while all
+  observed leader states showed a hold, and failures in the same window as a
+  peer failure. Neither coincidence nor distinct scope labels establish
+  independent capacity. Redundancy credit stays zero pending a separate
+  matched comparison showing more verified work without billing, retry or
+  correctness regressions.
 
   The scout runs the one-time coding competency probe with `node scripts/qualify-tool-route.mjs --base-url https://provider.example/v1 --model <model-id>`,
   or with `node scripts/qualify-tool-route.mjs --source <grunt-source-id>` for a configured

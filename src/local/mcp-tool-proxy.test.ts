@@ -2,7 +2,11 @@ import { describe, it, expect, afterEach } from 'vitest';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { McpToolProxy, type McpToolEndpoint } from './mcp-tool-proxy.js';
-import { decode } from './api.js';
+import { createLocalApp, decode } from './api.js';
+import { observeAttemptDispatch } from './diagnostic-types.js';
+import { Sources } from './source.js';
+import { admitListed } from './fixtures/admitted-models.js';
+import { legacyKiloRegistry } from './fixtures/kilo-registry.js';
 import { encode, events } from './api-codecs.js';
 import { SourceError, type ModelRequest } from './source-contract.js';
 
@@ -26,6 +30,53 @@ function client({ url, headers }: McpToolEndpoint) {
 describe('blocking MCP calls', () => {
   const proxy = new McpToolProxy();
   afterEach(() => proxy.close());
+
+  it.each([true, false])('keeps only the same MCP session’s dispatch evidence across sequential native calls (known=%s)', async known => {
+    const registry = admitListed({ ...legacyKiloRegistry, adapters: legacyKiloRegistry.adapters.filter(a => a.id === 'zro') });
+    let launched = 0;
+    const pool = new Sources([{
+      id: 'zro', available: async () => true,
+      complete: async (req, signal) => {
+        const resumed = proxy.resume(req, signal);
+        if (resumed) return resumed;
+        launched++;
+        if (known) observeAttemptDispatch({ account: 'local_session', model: 'selected-at-launch' });
+        return proxy.start(req, signal, 5000, async endpoint => {
+          const rpc = client(endpoint);
+          await rpc('tools/call', { name: 'read_file', arguments: {} });
+          await rpc('tools/call', { name: 'read_file', arguments: {} });
+          return { text: 'finished', servedModel: 'actual-terminal-model' };
+        });
+      }
+    }], { registry: () => registry });
+    try {
+      const app = createLocalApp(pool);
+      const messages: ModelRequest['messages'] = [{ role: 'user', content: 'Read both files.' }];
+      const models = [];
+      for (let turn = 0; turn < 3; turn++) {
+        const response = await app.request('http://127.0.0.1:8788/v1/chat/completions', {
+          method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Grunt-Qualify': '1' },
+          body: JSON.stringify({ model: 'zro', messages, tools: request.tools, tool_choice: 'auto', stream: true })
+        });
+        expect(response.status).toBe(200);
+        expect(response.headers.get('x-grunt-source')).toBe('zro');
+        expect(response.headers.get('x-grunt-adapter-sha256')).toMatch(/^[a-f0-9]{64}$/);
+        models.push(response.headers.get('x-grunt-model'));
+        const body = await response.text();
+        if (turn === 2) {
+          expect(body).toContain('finished');
+          break;
+        }
+        const deltas = body.split('\n').filter(line => line.startsWith('data: {')).map(line => JSON.parse(line.slice(6)).choices[0].delta);
+        const call = deltas.flatMap(delta => delta.tool_calls ?? [])[0];
+        expect(call.function.name).toBe('read_file');
+        messages.push({ role: 'assistant', content: '', tool_calls: [call] }, { role: 'tool', content: 'ok', tool_call_id: call.id });
+      }
+      expect(launched).toBe(1);
+      const expected = known ? 'selected-at-launch' : null;
+      expect(models).toEqual([expected, expected, 'actual-terminal-model']);
+    } finally { await pool.close(); }
+  });
 
   it('allows a CLI with conversation replay to start from complete tool results without a paused process', async () => {
     const call = { id: 'previous-call', type: 'function' as const, function: { name: 'read_file', arguments: '{}' } };

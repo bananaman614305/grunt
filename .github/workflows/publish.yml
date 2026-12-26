@@ -31,6 +31,8 @@ jobs:
           fi
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          # Include the pinned reference revision for the provider-loss check.
+          fetch-depth: 0
           persist-credentials: false
       - uses: pnpm/action-setup@f40ffcd9367d9f12939873eb1018b921a783ffaa # v4
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
@@ -53,8 +55,12 @@ jobs:
       - run: pnpm install --frozen-lockfile --ignore-scripts
       - run: pnpm lint
       - run: pnpm test
-      - name: Check passive efficiency collection
-        run: python3 -m unittest discover -s scripts -p test_passive_efficiency_collector.py
+      - name: Check passive efficiency collection and provider metrics
+        run: python3 -m unittest discover -s scripts -p 'test_*.py'
+      - name: Compare verified work after provider loss with the previous release
+        run: |
+          set -o pipefail
+          pnpm exec tsx scripts/supply-ablation-benchmark.ts --release | jq '{previousRevision, passed, blockers, summary}'
       - run: pnpm build
         env:
           POSTHOG_PROJECT_KEY: ${{ secrets.POSTHOG_PROJECT_KEY }}

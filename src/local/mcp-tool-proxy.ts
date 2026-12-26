@@ -190,6 +190,7 @@ class Session {
   private turnAttempts = new Map<number, { requestId: string; attemptId: string; sink: DiagnosticSink }>();
 
   private readonly classifyDeadlineAbort: boolean;
+  private readonly launchModel = currentDiagnosticContext()?.attemptModel?.dispatched;
 
   constructor(request: ModelRequest, private timeout: number, options?: McpToolProxyOptions, direct = false, classifyDeadlineAbort = false) {
     this.classifyDeadlineAbort = classifyDeadlineAbort;
@@ -584,6 +585,11 @@ class Session {
       this.expected = request.expectedFunctionCall;
       this.turnHadCalls = false;
     }
+    // A validated continuation unblocks the same CLI invocation. Preserve its
+    // dispatch identity without recording a new dispatch or claiming a served
+    // model. Explicit model evidence on this turn still takes precedence.
+    const attempt = currentDiagnosticContext()?.attemptModel;
+    if (attempt && this.launchModel) attempt.dispatched ??= this.launchModel;
     this.history = this.historyFor(messages, true);
     this.turn = deferred<Completion>();
     this.issued = [];

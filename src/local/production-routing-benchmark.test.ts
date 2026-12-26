@@ -18,7 +18,15 @@ it('replays the production router against an automatic single-source control wit
     const artifact = process.env.GRUNT_ROUTING_BENCHMARK_ARTIFACT;
     const replay = await replayProductionRouting(clock, artifact ? undefined : [17]);
     const routes = (arm: typeof replay.trials[number]['full'], task: string) => arm.dispatch.filter(entry => entry.task === task).map(entry => entry.source);
+    expect(replay.efficiencyComparable).toBe(false);
+    expect(replay.full).toMatchObject({
+      knownZeroInputAttempts: replay.trials.length, missingInputUsage: 3 * replay.trials.length,
+      verifiedPerMillionInput: null, inputTokens: null, outputTokens: null, cachedInputTokens: null,
+      observedCachedInputTokens: 2048 * replay.trials.length, passFraction: 11 / 14
+    });
+    expect(replay.full.estimatedVerifiedPerMillionInput).toBe(1_000_000 * replay.full.verified / replay.full.estimatedInputTokens!);
     for (const { fixed, full } of replay.trials) {
+      expect(fixed.results.map(row => row.trialId).sort()).toEqual(full.results.map(row => row.trialId).sort());
       const result = (task: string) => full.results.find(entry => entry.task === task);
       expect(fixed.dispatch.every(entry => entry.source === primary)).toBe(true);
       expect(full.dispatch.every(entry => !excluded.some(id => id === entry.source))).toBe(true);
@@ -35,6 +43,12 @@ it('replays the production router against an automatic single-source control wit
       expect(routes(full, 'reopened-cooldown')).toEqual([secondary]);
       expect(routes(full, 'after-quota-reset')).toEqual([primary]);
       expect(routes(full, 'partial-tool')).toEqual([primary, secondary]);
+      expect(result('quota-fallback')?.usage).toMatchObject({ knownZeroInputAttempts: 1, missingInputUsage: 0 });
+      expect(result('warm-pinned-32k')?.usage.cachedInputTokens).toBe(2048);
+      expect(result('cancel-before-output')?.usage).toMatchObject({ missingInputUsage: 1, knownZeroInputAttempts: 0 });
+      expect(result('wrong-answer')?.usage.verifiedPerMillionInput).toBe(0);
+      expect(result('partial-tool')?.usage.estimatedInputTokens).toBe(full.dispatch.filter(row => row.task === 'partial-tool')
+        .reduce((n, row) => n + row.estimatedInputTokens, 0));
       const tool = result('partial-tool');
       expect(tool).toMatchObject({ verified: true, firstToolMs: expect.any(Number), outputDelivery: 'sse' });
       expect(tool?.serverFirstToolMs).toBe(tool?.firstToolMs);
@@ -51,7 +65,7 @@ it('replays the production router against an automatic single-source control wit
         expect(arm.history.performanceRows).toBeGreaterThan(0);
         expect(arm.history.before?.reason).toBe('quota');
         expect(arm.history.after).toEqual(arm.history.before);
-        expect(arm.results.flatMap(entry => entry.attempts).map(entry => entry.source).sort())
+        expect(arm.results.flatMap(entry => entry.attempts).filter(entry => entry.outcome !== undefined).map(entry => entry.source).sort())
           .toEqual(arm.dispatch.map(entry => entry.source).sort());
       }
     }
