@@ -139,7 +139,15 @@ export function modelRecordErrors(value: unknown): string[] {
 export function readModelRecords(value: unknown): ModelRecord[] {
   const errors = modelRecordErrors(value);
   if (errors.length) throw new Error(`Invalid model records: ${errors[0]}`);
-  return value as ModelRecord[];
+  // Older feeds stored a single failed route quiz as a family rejection.
+  // Legacy competency records also pass through this decoder after conversion.
+  return (value as ModelRecord[]).map(record => {
+    const source = record.source;
+    if (record.score < 0 && source?.board === 'coding-v1' && source.route && source.raw === undefined && !record.routeScores) {
+      return { ...record, score: 0, routeScores: { [source.route]: record.score } };
+    }
+    return record;
+  });
 }
 
 // Public benchmark scores and context sizes older than SCORE_STALE_DAYS should

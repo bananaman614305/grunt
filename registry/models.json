@@ -302,7 +302,10 @@
   },
   {
     "family": "DeepSeek V4 Flash",
-    "score": -1,
+    "score": 0,
+    "routeScores": {
+      "orcarouter": -1
+    },
     "source": {
       "board": "coding-v1",
       "checkedAt": "2026-12-13",
@@ -316,7 +319,10 @@
   },
   {
     "family": "Hy3",
-    "score": -1,
+    "score": 0,
+    "routeScores": {
+      "orcarouter": -1
+    },
     "source": {
       "board": "coding-v1",
       "checkedAt": "2026-12-13",

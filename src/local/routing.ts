@@ -75,7 +75,9 @@ const metadataOnlyDenial = (code: ErrorCode | undefined, cause: string | undefin
   code !== 'logged_out' && code !== 'not_installed' && cause !== undefined && cause !== 'unconfigured' && cause !== 'auth_invalid';
 
 interface SkipCounts { limited: number; unconfigured: number; errored: number; local: number; localReason?: LocalLimitReason }
-export interface RoutingOptions { fixedChain?: boolean; fleetPrior?: (id: string) => Prior | undefined; usableOutputShadow?: UsableOutputShadow; adaptiveCapacity?: AdaptiveCapacity; attemptAcceptanceMs?: number; recoveryAttemptAcceptanceMs?: number; failedAttemptBudgetMs?: number; toolPreCommitStallMs?: number; firstToolPreCommitStallMs?: number; recoveryToolPreCommitStallMs?: number; coldProbeBudgetMs?: number; sessionIdleTtlMs?: number; scheduleRecovery?: (id: string, at: number) => void; registry: () => Registry; localOptIns?: ReadonlySet<string>; unrouted?: ReadonlySet<string>; random?: () => number; now?: () => number; pending?: ReadonlySet<string>; disabled?: ReadonlySet<string>; observation?: SourceStatus; availability?: SourceAvailability; attempt?: (source: Source, request: ModelRequest, signal: AbortSignal) => Promise<Completion>; observe?: (source: string, reason: NonNullable<DiagnosticEvent['reason']>, skipped?: boolean) => void; observeEligible?: (source: string, at: number) => void; dropped?: (source: string) => void }
+export interface RoutingOptions {
+  quotaWait?: (ms: number, signal: AbortSignal) => Promise<void>;
+  fixedChain?: boolean; fleetPrior?: (id: string) => Prior | undefined; usableOutputShadow?: UsableOutputShadow; adaptiveCapacity?: AdaptiveCapacity; attemptAcceptanceMs?: number; recoveryAttemptAcceptanceMs?: number; failedAttemptBudgetMs?: number; toolPreCommitStallMs?: number; firstToolPreCommitStallMs?: number; recoveryToolPreCommitStallMs?: number; coldProbeBudgetMs?: number; sessionIdleTtlMs?: number; scheduleRecovery?: (id: string, at: number) => void; registry: () => Registry; localOptIns?: ReadonlySet<string>; unrouted?: ReadonlySet<string>; random?: () => number; now?: () => number; pending?: ReadonlySet<string>; disabled?: ReadonlySet<string>; observation?: SourceStatus; availability?: SourceAvailability; attempt?: (source: Source, request: ModelRequest, signal: AbortSignal) => Promise<Completion>; observe?: (source: string, reason: NonNullable<DiagnosticEvent['reason']>, skipped?: boolean) => void; observeEligible?: (source: string, at: number) => void; dropped?: (source: string) => void }
 interface Task {
   source?: string; lastTruncatedSource?: string; original: string; switched: boolean; busy: boolean;
   lastUsedAt: number;
@@ -901,6 +903,7 @@ export class StickyRouter {
     const imageRequired = textRequest === undefined;
     const checkInput = requestLimitCheck(this.observation, explicit);
     const attempted = new Set<string>(), refused = new Set<string>(), sizeRefused = new Set<string>();
+    let quotaWait = !explicit && !fallback ? this.options.quotaWait : undefined;
     let imageRefusal: SourceError | undefined;
     const observedEligible = new Set<string>();
     const checking = new Map<string, Source>();
@@ -1004,6 +1007,7 @@ export class StickyRouter {
         const currentRegistry = this.options.registry();
         const eligible: Candidate[] = [];
         const unknownCandidates: Candidate[] = [];
+        let nextQuotaReset = Infinity;
         const retryTimes: number[] = [];
         let transient = false;
         let pendingWait: number | undefined;
@@ -1048,6 +1052,10 @@ export class StickyRouter {
             const hold = this.cooldown(source.id);
             if (hold && hold.until > this.now()) {
               if (Number.isFinite(hold.until)) { retryTimes.push(hold.until); transient = true; }
+              if (quotaWait && !attempted.has(source.id) && hold.code === 'quota'
+                && observation.sharedQuotaRetryAt(source.id) === hold.until) {
+                nextQuotaReset = Math.min(nextQuotaReset, hold.until);
+              }
               if (hold.code !== 'quota') counts.errored++;
               else if (observation.sharedQuotaRetryAt(source.id) !== undefined || !countLocal(source)) counts.limited++;
             } else countLocal(source);
@@ -1150,6 +1158,18 @@ export class StickyRouter {
           }
         }
         if (!eligible.length) {
+          // Wait once for a provider-confirmed reset, then rerun the normal
+          // admission checks. Never clear a hold or replay an attempted route.
+          const waitMs = quotaWait ? nextQuotaReset - this.now() : Infinity;
+          if (quotaWait && waitMs <= 2000 && waitMs < recoveryLeft()) {
+            const wait = quotaWait;
+            quotaWait = undefined;
+            if (waitMs > 0) {
+              observeRequestPhase('checking_routes');
+              await wait(waitMs, signal);
+            }
+            continue;
+          }
           // No source lists image input at all: that is the request's shape, not quota, so say so as an invalid request.
           const imageRefused = imageRequired && !this.sources.some(source => (!explicit || source.id === request.model)
             && !this.options.unrouted?.has(source.id)
@@ -1449,6 +1469,7 @@ export class StickyRouter {
             throw failure;
           }
           if (!canReplay(failure)) throw failure;
+          if (failure.code !== 'quota' || !failure.sharedQuota || failure.diagnostics?.httpStatus !== 429) quotaWait = undefined;
           if (failure instanceof ToolPreCommitTimeout && (!canFailOver?.() || recoveryExpired())) throw failure;
           // A named source has no other route to try: report its own failure, not an empty pool. That includes
           // a reply cut at the output budget, which is not a context refusal.

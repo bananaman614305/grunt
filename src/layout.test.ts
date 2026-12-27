@@ -29,6 +29,8 @@ it("tracks only the local app, packaged skill, proof adapters, static site, regi
   files.add("scripts/smoke-packed-cli.mjs");
   files.add("scripts/recovery-audit.mjs");
   files.add("scripts/qualify-tool-route.mjs");
+  files.add("scripts/matched-provider-benchmark.mjs");
+  files.add("docs/matched-provider-benchmark.md");
   files.add("scripts/sync-model-benchmarks.mjs");
   files.add("scripts/verification-benchmark.ts");
   files.add("scripts/production-routing-benchmark.ts");

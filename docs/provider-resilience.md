@@ -93,6 +93,11 @@ pnpm exec tsx scripts/supply-ablation-benchmark.ts --release
 # Experimental shared deadlines, then the independent-budget control
 pnpm exec tsx scripts/supply-ablation-benchmark.ts --coordinated
 pnpm exec tsx scripts/supply-ablation-benchmark.ts --coordinated --distinct
+# Isolate the effect of waiting with route-specific deadlines
+pnpm exec tsx scripts/supply-ablation-benchmark.ts --wait-only
+# Shared deadlines and bounded waits, then the independent-budget control
+pnpm exec tsx scripts/supply-ablation-benchmark.ts --paced
+pnpm exec tsx scripts/supply-ablation-benchmark.ts --paced --distinct
 # Same confirmation set, opt-in adaptive routing
 pnpm exec tsx scripts/supply-ablation-benchmark.ts --adaptive
 ```
@@ -130,8 +135,8 @@ must preserve the total verified count, keep successful p90 latency within
 10% and retain at least 99% of verified tasks per elapsed hour. Healthy pools
 require throughput parity, zero failures and zero 429s. Any early retry on
 a route's own deadline, incorrect edit, dispatch to a parked account or
-missing free attestation blocks promotion. The `--coordinated` experiment
-also requires zero shared early retries. Adaptive promotion also requires
+missing free attestation blocks promotion. Both `--coordinated` and `--paced`
+also require zero shared early retries. Adaptive promotion also requires
 a positive lower bound
 for the relative throughput gain under pressure without the leader, using
 the confirmation seeds. The bound is the 2.5th percentile of 2,000 paired
@@ -172,6 +177,63 @@ but a fixed number of tasks can then finish before the next refill. With
 the leader's bucket removed under pressure, the rate rose from 2,266.64
 to 2,377.57 verified edits per simulated hour while the count fell from
 674 to 601. The experiment remains opt-in.
+
+### Bounded quota waits
+
+`--paced` models both `GRUNT_SHARED_QUOTA_ALIASES=1` and `GRUNT_QUOTA_WAIT=1`.
+Both switches default off. `--wait-only` models `GRUNT_QUOTA_WAIT=1`
+alone, with each route keeping its own deadline. This comparison isolates
+waiting. It uses the default release gates and cannot establish that
+aliases honor a common deadline. The automatic weighted pool can wait once
+for at most two seconds when exhausted, if an unattempted route has a
+known quota reset within the remaining recovery budget. Prior failures
+must be safe to replay and carry a scoped HTTP 429. Explicit requests
+and fallback chains bypass this wait. Cancellation interrupts the wait.
+The router rechecks eligibility after waking.
+
+The fixture advances its clock by the requested delay. Successful p90
+includes waits on those requests. Elapsed time includes all accepted and
+rejected attempts, waits and one second of caller backoff after each
+exhausted request. `requestsWith429` counts affected client requests and
+`http429` counts responses across attempts. `noDispatch` counts exhausted
+requests that never reached an upstream. `blockedDispatches` counts final
+capacity checks that prevented a send. Routes skipped earlier during
+selection do not reach that check.
+
+**Pacing failed the shared-budget gates.** Counts below compare 0.10.91
+with pacing on shared budgets. The current default matched the release
+on every paired trial. Development used 4,800 requests and each other
+set used 9,600. Rates pool all simulated elapsed time.
+
+| Seeds | Verified | Verified/hour | 429 responses | Requests with 429 | Shared early retries | Waits | Wait seconds |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Development | 4,372 → 4,470 | 2,797.65 → 2,800.64 | 1,915 → 1,213 | 1,233 → 1,154 | 828 → 0 | 235 | 306.200 |
+| Original confirmation | 8,629 → 8,747 | 2,846.85 → 2,859.89 | 2,980 → 1,909 | 1,890 → 1,805 | 1,278 → 0 | 312 | 490.301 |
+| Fresh confirmation | 8,882 → 8,937 | 2,786.85 → 2,827.66 | 3,284 → 2,229 | 2,111 → 2,108 | 1,311 → 0 | 393 | 351.278 |
+
+On the original confirmation set, removing the top two under pressure
+reduced throughput by 1.20%. Removing the leader's bucket raised p90
+from 1,854 to 2,681 ms under pressure and from 1,827 to 2,649 ms during
+cooldown. On fresh seeds the full pool lost two verified edits during
+cooldown (637 to 635). Removing the bucket raised cooldown p90 from
+1,850 to 2,047 ms. The independent-budget control passed on all three
+sets. Pacing can still change its results by waiting for a route's own
+reset. On the original set that recovered 84 edits and added 78 HTTP 429s.
+
+Waiting alone also failed on shared budgets. On the original set,
+`--wait-only` verified 8,838 edits but reduced the rate to 2,813.59/hour
+and raised early shared retries to 1,693. On fresh seeds it verified
+8,989 edits at 2,780.91/hour with 1,470 early shared retries. Removing
+the leader's bucket raised fresh p90 to 2,147 ms under both pressure
+and cooldown. Neither experiment qualifies for default routing.
+
+To repeat the fresh comparison, use these seeds with each mode, with
+and without `--distinct`. Reserve a new set for any further tuning.
+
+```bash
+pnpm exec tsx scripts/supply-ablation-benchmark.ts --paced \
+  633971343 1144638009 3097514943 2944479802 1925861816 466249848 3714033083 1086171980
+```
 
 ## Local observations
 

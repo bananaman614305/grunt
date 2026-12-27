@@ -1,3 +1,4 @@
+import { setTimeout as delay } from 'node:timers/promises';
 import type { Prior } from './bandit.js';
 import { AdaptiveCapacity } from './adaptive-capacity.js';
 import { UsableOutputShadow } from './usable-output-shadow.js';
@@ -152,6 +153,9 @@ export function configure(
   const unrouted = new Set(ids.filter(id => !knownAdapters.has(id) && !localOptIns.has(id) && !isDeclarative(id) && !isDeclarativeApp(id)));
   const routing = !unrouted.size || selection.automatic
     ? { ...(fleetPrior ? { fleetPrior } : {}), registry: routingRegistry, localOptIns, ...(unrouted.size ? { unrouted } : {}),
+      ...(gruntEnv('QUOTA_WAIT', env) === '1' ? {
+        quotaWait: (ms: number, signal: AbortSignal) => delay(ms, undefined, { signal })
+      } : {}),
       ...(gruntEnv('ADAPTIVE_CAPACITY', env) === '1' ? { adaptiveCapacity: new AdaptiveCapacity() } : {}),
       ...(gruntEnv('ROUTING_SHADOW', env) === '1' ? { usableOutputShadow: new UsableOutputShadow() } : {}) } : undefined;
   if (routing && unrouted.size) {

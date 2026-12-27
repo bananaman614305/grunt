@@ -31,6 +31,7 @@ import {
   SourceError,
   answeredBy,
   canReplay,
+  preventReplay,
   completionResponseBytes,
   failureLabel,
   effectiveReasoningEffort,
@@ -360,6 +361,8 @@ export class Sources {
       return result;
     }, async error => {
       if (trackDispatch) record(undefined, error);
+      // A late quota response cannot authorize replay after native work.
+      if (this.routing?.quotaWait && nativeWork) error = preventReplay(error, 'Adapter request failed after native work');
       hooks?.failed?.(error);
       if (error instanceof SourceError && error.sharedQuota) await this.observation.recordSharedQuota(source.id, error);
       throw error;
@@ -438,6 +441,11 @@ export class Sources {
   auditAdapters() { return this.registeredRouter?.auditAdapters() ?? []; }
   diagnosticStore() { return this.diagnostics; }
   routingPolicy(): NonNullable<DiagnosticEvent['routingPolicy']> {
+    if (this.routing?.quotaWait) {
+      if (this.routing.adaptiveCapacity) return this.routing.usableOutputShadow
+        ? 'adaptive-capacity-v2+quota-wait-v1+cost-shadow-v1' : 'adaptive-capacity-v2+quota-wait-v1';
+      return this.routing.usableOutputShadow ? 'quota-wait-v1+cost-shadow-v1' : 'quota-wait-v1';
+    }
     if (this.routing?.adaptiveCapacity) return this.routing.usableOutputShadow ? 'adaptive-capacity-v2+cost-shadow-v1' : 'adaptive-capacity-v2';
     return this.routing?.usableOutputShadow ? 'cost-shadow-v1' : 'baseline';
   }

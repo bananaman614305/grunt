@@ -123,3 +123,27 @@ releaseTest('honors alias deadlines and reports every failed promotion gate', as
     }
   }
 }, 120_000);
+
+releaseTest('charges quota waits, rejected attempts and caller backoff to the paced coding arm', async () => {
+  const report = await releaseReport('--paced', '17');
+  expect(report.paced && report.coordinated).toBe(true);
+  expect(report.pairs.some(pair => pair.candidate.waits > 0)).toBe(true);
+  for (const { arm, candidate, providers, scenario } of report.pairs) {
+    expect(arm.waits).toBe(0);
+    expect(candidate.policy).toBe('quota-wait-v1');
+    expect(candidate.earlyRetries + candidate.sharedEarlyRetries + candidate.incorrect + candidate.billingFailures).toBe(0);
+    expect(candidate.maxWaitMs).toBeLessThanOrEqual(2000);
+    expect(candidate.waitMs).toBeLessThanOrEqual(candidate.waits * candidate.maxWaitMs);
+    expect(candidate.requestsWith429).toBeLessThanOrEqual(candidate.http429);
+    if (scenario === 'healthy') expect(candidate).toEqual({ ...arm, policy: candidate.policy });
+    for (const result of [arm, candidate]) {
+      const servedMs = providers.reduce((ms, p) => ms + p.latencyMs * result.usableBySource[p.id]!, 0);
+      expect(result.elapsedMs).toBe(servedMs + result.rejectedMs + result.waitMs + result.backoffMs);
+      expect(result.backoffMs).toBe(result.failed * 1000);
+    }
+  }
+  for (const { previous, candidate, scenario, failures } of report.summary) {
+    expect(candidate.verifiedPerHour).toBe(candidate.verified * 3_600_000 / candidate.elapsedMs);
+    expect(failures).toEqual(releaseFailures(previous, candidate, scenario, true));
+  }
+}, 120_000);

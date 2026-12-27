@@ -49,7 +49,7 @@ class ProbeError extends Error {
   }
 }
 
-function createCodingTasks() {
+export function createCodingTasks() {
   return [
     {
       name: 'l1-single-file',
@@ -849,7 +849,7 @@ async function recordHttpFailure(response, sample) {
   );
 }
 
-async function readTurn(response, startedAt, source, sample) {
+async function readTurn(response, startedAt, source, sample, onFrame) {
   if (!response.ok) await recordHttpFailure(response, sample);
   check(!source || response.headers.get('x-grunt-source') === source, 'Grunt did not confirm the requested source', 'route', { reason: 'source-mismatch' });
   if (source) {
@@ -865,7 +865,11 @@ async function readTurn(response, startedAt, source, sample) {
   for await (const data of sseData(response.body)) {
     if (data === '[DONE]') break;
     let frame;
-    try { frame = JSON.parse(data); } catch { throw new ProbeError('Malformed JSON in provider stream', 'route'); }
+    try { frame = JSON.parse(data); } catch {
+      onFrame?.(null);
+      throw new ProbeError('Malformed JSON in provider stream', 'route');
+    }
+    onFrame?.(frame);
     if (frame.error) {
       sample.httpStatus = response.status;
       const { code, type } = frame.error;
@@ -1048,7 +1052,7 @@ function resetAttemptFields(sample) {
 async function sendTurn({
   baseUrl, model, source, apiKey, messages, tools, toolChoice, maxTokens,
   latency, mode, fetcher, sleep, maxAttempts, baseBackoffMs, maxRetryDelayMs, maxRetryWaitMs,
-  cooldownMs, hasPriorTurns, sample
+  cooldownMs, hasPriorTurns, sample, benchmark
 }) {
   if (cooldownMs && hasPriorTurns) await sleep(cooldownMs);
   for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
@@ -1076,7 +1080,7 @@ async function sendTurn({
           max_tokens: maxTokens
         })
       });
-      const message = await readTurn(response, startedAt, source, sample);
+      const message = await readTurn(response, startedAt, source, sample, benchmark?.onFrame);
       sample.elapsedMs = performance.now() - startedAt;
       const measuredMs = mode === 'grunt' ? sample.elapsedMs : sample.ttftMs;
       if (!(measuredMs < latency.limitMs)) {
@@ -1085,6 +1089,7 @@ async function sendTurn({
       return message;
     } catch (error) {
       const timedOut = cutoff.aborted || error?.name === 'TimeoutError' || error?.name === 'AbortError';
+      if (timedOut) benchmark?.onTimeout?.();
       const probeError = error instanceof ProbeError
         ? error
         : new ProbeError(
@@ -1114,7 +1119,19 @@ async function sendTurn({
   }
 }
 
-export async function qualifyToolRoute({
+export function qualifyToolRoute(options) {
+  return runSuite(options);
+}
+
+// A single trial cannot confer qualification, even when every hidden check passes.
+export async function runCodingTrial(scenario, options, onFrame, onTimeout) {
+  const task = createCodingTasks().find(entry => entry.name === scenario);
+  check(task && !options.nativeCheck && typeof options.fetcher === 'function', 'Invalid coding trial', 'route');
+  const result = await runSuite(options, { task, onFrame, onTimeout });
+  return { verdict: result.verdict, scenario: result.scenarios[0], turns: result.turns };
+}
+
+async function runSuite({
   baseUrl,
   model,
   source,
@@ -1132,7 +1149,7 @@ export async function qualifyToolRoute({
   maxRetryWaitMs = DEFAULT_MAX_RETRY_WAIT_MS,
   fetcher = fetch,
   sleep = delay
-}) {
+}, benchmark) {
   check(Number.isSafeInteger(cooldownMs) && cooldownMs >= 0 && cooldownMs <= 2 ** 31 - 1, 'Invalid delay between provider requests', 'route');
   check(Number.isSafeInteger(maxAttempts) && maxAttempts >= 1 && maxAttempts <= 10, 'Invalid retry attempt limit', 'route');
   check(Number.isSafeInteger(maxTokens) && maxTokens >= 256, 'Invalid max_tokens value', 'route');
@@ -1144,7 +1161,7 @@ export async function qualifyToolRoute({
     metric: mode === 'grunt' ? 'whole-reply' : 'first-token',
     limitMs: effectiveLatencyLimitMs,
     failure: `${mode === 'grunt' ? 'Whole reply' : 'First token'} took ${durationLabel} or more`,
-    cutoffMs: Math.max(turnTimeoutMs, effectiveLatencyLimitMs + 10_000)
+    cutoffMs: benchmark ? effectiveLatencyLimitMs : Math.max(turnTimeoutMs, effectiveLatencyLimitMs + 10_000)
   };
   const report = {
     suite: COMPETENCY_SUITE,
@@ -1178,7 +1195,7 @@ export async function qualifyToolRoute({
     const message = await sendTurn({
       baseUrl, model, source, apiKey, messages, tools, toolChoice: 'auto',
       maxTokens, latency, mode, fetcher, sleep, maxAttempts: nativeCheck ? 1 : maxAttempts,
-      baseBackoffMs, maxRetryDelayMs, maxRetryWaitMs, cooldownMs, hasPriorTurns, sample
+      baseBackoffMs, maxRetryDelayMs, maxRetryWaitMs, cooldownMs, hasPriorTurns, sample, benchmark
     });
     assertConsistentAttestation(sample);
     return message;
@@ -1220,7 +1237,7 @@ export async function qualifyToolRoute({
   }
 
   // L1-L3: real in-memory read_file / apply_edit / run_tests coding competency tasks.
-  for (const task of createCodingTasks()) {
+  for (const task of benchmark ? [benchmark.task] : createCodingTasks()) {
     const taskStarted = performance.now();
     const workspace = { ...task.files };
     const messages = [{ role: 'user', content: task.prompt }];
