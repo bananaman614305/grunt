@@ -70,7 +70,11 @@ and served `context`. Public coding benchmark scores normalize to the
 DeepSeek V4.1 Flash = `100` scale (`Math.round((raw / reference) * 1000) / 10`,
 with scores below `28.5 / 38.5` — about 74.03% — mapped to `-1`). One-time
 coding competency quiz passes receive `score: 1`, so benchmarked models
-naturally outrank quiz-only passes with a single number. Validation warns when
+naturally outrank quiz-only passes with a single number. A failed coding quiz
+on one route belongs in `routeScores` for that adapter. Without independent
+family evidence, keep the default score at zero. The decoder also scopes
+older single-route `coding-v1` failures to their recorded adapter.
+Validation warns when
 a public benchmark source or context check is more than 60 days old; one-time
 qualification verdicts are never periodically re-probed. Run
 `node scripts/sync-model-benchmarks.mjs --check` (or `--write`, or

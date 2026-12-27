@@ -6,6 +6,7 @@ import { createLocalApp } from './api.js';
 import { observeAttemptDispatch } from './diagnostic-types.js';
 import { admitListed } from './fixtures/admitted-models.js';
 import { legacyKiloRegistry } from './fixtures/kilo-registry.js';
+import { configure } from './source-factory.js';
 import { configuredQuotaKey } from './provider-capacity-scope.js';
 import { RoutingHistory, type CapacityScopeKey } from './routing-history.js';
 import { noteCapacityDispatch, SourceError, Sources, type ModelRequest, type Source } from './source.js';
@@ -188,4 +189,80 @@ it('skips an alias during fallback without a database and admits a rotated crede
     await expect(run()).resolves.toHaveProperty('text');
     expect(calls).toHaveLength(3);
   } finally { await pool.close(); }
+});
+
+it.each([
+  ['reset', 2000, 1, 2],
+  ['parked while asleep', 1500, 1, 1],
+  ['explicit', 1500, 0, 1],
+  ['budget expires', 1500, 1, 1],
+  ['too far', 2001, 0, 1],
+  ['budget', 1500, 0, 1],
+  ['early wake', 1500, 1, 1],
+  ['cancel', 1500, 1, 1],
+  ['unsafe', 1500, 0, 1],
+  ['native', 1500, 0, 1],
+  ['disabled', 1500, 0, 1]
+] as const)('paces an exhausted pool once at a known reset (%s)', async (mode, delay, waits, attempts) => {
+  const ids = ['kilo', 'numes'];
+  const shared = (id: string) => configuredQuotaKey(tmpdir(), id, 'https://example.com/v1/chat/completions',
+    'fixture-model', 'fixture-key', { GRUNT_SHARED_QUOTA_ALIASES: '1' })!;
+  const calls: string[] = [], sleeps: number[] = [];
+  let time = Date.now();
+  const controller = new AbortController();
+  const retryAt = time + delay;
+  const sources: Source[] = ids.map(id => ({
+    id, available: async () => true, sharedQuotaKey: async () => shared(id),
+    accountParked: () => mode === 'parked while asleep' && sleeps.length ? 'no_credit' : undefined,
+    async complete(_request, _signal, _output, native) {
+      calls.push(id);
+      if (calls.length === 1) {
+        if (mode === 'native') native?.();
+        const error = new SourceError('quota', 'Limited', delay / 1000, undefined, { httpStatus: 429 });
+        if (mode === 'unsafe') error.replay = 'unsafe';
+        error.sharedQuota = { key: shared(id), retryAt };
+        throw error;
+      }
+      return { text: id };
+    }
+  }));
+  const registry = admitListed({ ...legacyKiloRegistry,
+    adapters: ids.map(id => legacyKiloRegistry.adapters.find(adapter => adapter.id === id)!) });
+  const quotaWait = async (ms: number, signal: AbortSignal) => {
+    sleeps.push(ms);
+    time += mode === 'early wake' ? ms - 1 : ms;
+    if (mode === 'budget expires') time += 1000;
+    if (mode === 'cancel') controller.abort();
+    signal.throwIfAborted();
+  };
+  const pool = new Sources(sources, { registry: () => registry, now: () => time, random: () => 0.4,
+    ...(mode === 'budget expires' ? { failedAttemptBudgetMs: 2000 } : {}),
+    ...(mode === 'budget' ? { failedAttemptBudgetMs: 1000 } : {}),
+    ...(mode === 'disabled' ? {} : { quotaWait }) });
+  try {
+    const turn = pool.complete({ model: mode === 'explicit' ? 'kilo' : 'grunt', cwd: tmpdir(), stream: false, tools: [],
+      messages: [{ role: 'user', content: 'Synthetic turn.' }] }, controller.signal);
+    if (mode === 'reset') {
+      await expect(turn).resolves.toHaveProperty('text');
+      expect(time).toBe(retryAt);
+    } else if (mode === 'cancel') await expect(turn).rejects.toMatchObject({ name: 'AbortError' });
+    else if (mode === 'budget expires') await expect(turn).rejects.toMatchObject({ code: 'timeout' });
+    else if (mode === 'parked while asleep') await expect(turn).rejects.toBeInstanceOf(SourceError);
+    else await expect(turn).rejects.toMatchObject({ code: 'quota' });
+    expect(sleeps).toEqual(waits ? [delay] : []);
+    expect(calls).toHaveLength(attempts);
+    expect(new Set(calls).size).toBe(attempts);
+  } finally { await pool.close(); }
+});
+
+it('enables reset waits only through the explicit opt-in', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'grunt-quota-wait-'));
+  try {
+    for (const flag of ['', '0', '1']) {
+      const pool = configure({ GRUNT_SOURCES: 'kilo', GRUNT_CONFIG_DIR: directory,
+        GRUNT_SHARED_QUOTA_ALIASES: '1', GRUNT_QUOTA_WAIT: flag });
+      try { expect(pool.routingPolicy()).toBe(flag === '1' ? 'quota-wait-v1' : 'baseline'); }
+      finally { await pool.close(); }
+    }
+  } finally { await rm(directory, { recursive: true, force: true }); }
 });

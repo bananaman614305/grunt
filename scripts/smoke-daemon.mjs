@@ -7,6 +7,10 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 
+const { configure } = await import('../dist/local/main.js');
+assert.equal(configure, (await import('../dist/local/source-factory.js')).configure);
+assert.equal(typeof configure, 'function');
+
 const root = await realpath(await mkdtemp(join(tmpdir(), 'grunt-daemon-smoke-')));
 const version = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8')).version;
 try {

@@ -1167,7 +1167,7 @@ it('projects --publish-v10 for both released v10 clients and current unified-sco
   for (const adapter of decodedWithOverlay.adapters) expect(adapter).not.toHaveProperty('weight');
   expect(decoded.modelScores?.find(record => record.family === 'K EXAONE')?.score).toBe(1);
   expect(decoded.modelScores?.find(record => record.family === 'Ergo 1.0')?.score).toBe(88.1);
-  expect(decoded.modelScores?.find(record => record.family === 'DeepSeek V4 Flash')?.score).toBe(-1);
+  expect(decoded.modelScores?.find(record => record.family === 'DeepSeek V4 Flash')).toMatchObject({ score: 0, routeScores: { orcarouter: -1 } });
 
   // CLI --publish-v10 round-trip verification.
   const path = await directory();

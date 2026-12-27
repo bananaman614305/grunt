@@ -83,6 +83,8 @@ const accountSlots = ['configured', 'anonymous', 'vaulted', 'local_session', 'ma
 export const diagnosticPoolStates = ['idle', 'working', 'switching', 'transient_error', 'provider_exhausted', 'globally_exhausted'] as const;
 export const diagnosticRoutingPolicies = [
   'baseline', 'cost-shadow-v1', 'adaptive-capacity-v1', 'adaptive-capacity-v1+cost-shadow-v1',
+  'quota-wait-v1', 'quota-wait-v1+cost-shadow-v1',
+  'adaptive-capacity-v2+quota-wait-v1', 'adaptive-capacity-v2+quota-wait-v1+cost-shadow-v1',
   'adaptive-capacity-v2', 'adaptive-capacity-v2+cost-shadow-v1'
 ] as const;
 

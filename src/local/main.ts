@@ -33,6 +33,8 @@ import { installedRuntimeBuild, installedRuntimeVersion } from './runtime-versio
 import { createRuntimeRoutingHistory } from './runtime-routing.js';
 import { configure } from './source-factory.js';
 
+// Existing qualification runners import the built entry point directly.
+export { configure };
 export const HOST = '127.0.0.1';
 
 function positive(value: string | undefined, fallback: number): number {

@@ -137,6 +137,30 @@ describe('model gate', () => {
     expect(effectiveModelScore(undefined, 'deepseek/deepseek-v4-pro-0813', bundledModels)).toBe(-1);
   });
 
+  it.each(['deepseek/deepseek-v4-flash-free', 'tencent/hy3-free'])('keeps a failed coding quiz local to its route for %s', model => {
+    expect(evaluateModel('orcarouter', model, bundledModels, MIN_SERVED_CONTEXT)).toMatchObject({
+      score: -1, reason: 'rejected on orcarouter (score -1)'
+    });
+    const other = { ...orca, model };
+    expect(effectiveModelScore(other.id, model, bundledModels, MIN_SERVED_CONTEXT - 1)).toBe(-1);
+    expect(effectiveModelScore(other.id, model, bundledModels, MIN_SERVED_CONTEXT)).toBe(0);
+    expect(admittedModels(other)).toEqual([model]);
+    expect(dispatchGate.run({ automatic: true }, () => admittedModels(other))).toEqual([]);
+    expect(effectiveModelScore('orcarouter', 'deepseek/deepseek-v4.1-flash-free', bundledModels)).toBe(100);
+  });
+
+  it('decodes old route quiz failures without lifting independent family rejections', () => {
+    const source = { board: 'coding-v1', checkedAt: '2026-12-13', route: 'gateway' };
+    const quiz = { family: 'Quiz', score: -1, source };
+    const benchmark = scored('Below', 27);
+    const decoded = readModelRecords([quiz, benchmark]);
+    expect(decoded[0]).toMatchObject({ score: 0, routeScores: { gateway: -1 } });
+    expect(quiz.score).toBe(-1);
+    expect(effectiveModelScore('elsewhere', 'below', decoded)).toBe(-1);
+    expect(effectiveModelScore('gateway', 'quiz', decoded)).toBe(-1);
+    expect(effectiveModelScore('elsewhere', 'quiz', decoded)).toBe(0);
+  });
+
   it('applies per-route score overrides without poisoning healthy routes', () => {
     const records: ModelRecord[] = [
       {
@@ -288,7 +312,8 @@ describe('model gate', () => {
     const models = decoded.modelScores!;
     expect(effectiveModelScore(undefined, 'particle-ai/particle-1:free', models)).toBe(88.2);
     expect(effectiveModelScore(undefined, 'k-exaone', models)).toBe(1);
-    expect(effectiveModelScore(undefined, 'tencent/hy3-free', models)).toBe(-1);
+    expect(effectiveModelScore(undefined, 'tencent/hy3-free', models)).toBe(0);
+    expect(effectiveModelScore('orcarouter', 'tencent/hy3-free', models)).toBe(-1);
     expect(() => validateRegistry({ ...legacyFeed, modelScores: null })).toThrow('Invalid model records');
   });
 

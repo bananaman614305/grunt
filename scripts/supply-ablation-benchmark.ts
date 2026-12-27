@@ -45,7 +45,7 @@ function p90(values: number[]) {
 
 type Provider = ReturnType<typeof supply>[number] & { bucket?: number };
 
-async function run(seed: number, scenario: Scenario, providers: Provider[], adaptive: boolean, coding = false, coordinated = false) {
+async function run(seed: number, scenario: Scenario, providers: Provider[], adaptive: boolean, coding = false, coordinated = false, paced = false) {
   // A parked account must never receive traffic, including when every free route is exhausted.
   const parked = 'supply-parked';
   const routes = coding ? [...providers, { ...providers[0]!, id: parked, bucket: -1 }] : providers;
@@ -59,6 +59,15 @@ async function run(seed: number, scenario: Scenario, providers: Provider[], adap
     modelScores: [{ family: model, score: 100, context: { tokens: 200_000, url: origin + '/models', checkedAt: '2026-12-26' } }]
   };
   let now = start, dispatches = 0, http429 = 0, failed = 0, noDispatch = 0, earlyRetries = 0, recovered = 0;
+  let rejectedMs = 0, waits = 0, waitMs = 0, maxWaitMs = 0, blockedDispatches = 0, requestsWith429 = 0;
+  const quotaWait = async (ms: number, signal: AbortSignal) => {
+    signal.throwIfAborted();
+    if (!Number.isFinite(ms) || ms <= 0) throw new Error('Invalid quota wait');
+    waits++;
+    waitMs += ms;
+    maxWaitMs = Math.max(maxWaitMs, ms);
+    now += ms;
+  };
   const latency: number[] = [];
   const usableBySource: Record<string, number> = {};
   let incorrect = 0, billingFailures = 0, aliasCollisions = 0, sharedEarlyRetries = 0;
@@ -81,7 +90,8 @@ async function run(seed: number, scenario: Scenario, providers: Provider[], adap
       async complete(request) {
         if (id === parked) billingFailures++;
         if (coding) {
-          await checkCapacityDispatch(scope);
+          try { await checkCapacityDispatch(scope); }
+          catch (error) { blockedDispatches++; throw error; }
           noteCapacityDispatch(scope);
         }
         observeAttemptDispatch({ account: 'configured' });
@@ -93,6 +103,7 @@ async function run(seed: number, scenario: Scenario, providers: Provider[], adap
         if (unavailable || now < budget.refillAt) {
           if (!unavailable && budget.last !== id) aliasCollisions++;
           http429++;
+          rejectedMs += rejectionMs;
           now += rejectionMs;
           const reset = unavailable ? start + outage.until : budget.refillAt;
           const retryAfter = Math.max(1, Math.ceil((reset - now) / 1000));
@@ -118,6 +129,7 @@ async function run(seed: number, scenario: Scenario, providers: Provider[], adap
   // arm with independent router, provider, session and observation state.
   let draw = randomStream(seed);
   const pool = new Sources(sources, { registry: () => registry, now: () => now, random: () => draw(),
+    ...(paced ? { quotaWait } : {}),
     ...(adaptive ? { adaptiveCapacity: new AdaptiveCapacity() } : {}) });
   try {
     const history: Message[] = [];
@@ -125,7 +137,7 @@ async function run(seed: number, scenario: Scenario, providers: Provider[], adap
       if (i % 50 === 0) history.length = 0;
       // Pair the draws by request so extra fallback attempts cannot shift the next trial.
       draw = randomStream(seed ^ Math.imul(i + 1, 0x9e3779b9));
-      const at = now, before = dispatches;
+      const at = now, before = dispatches, previous429 = http429;
       try {
         const reply = await pool.complete({
           model: 'grunt', cwd: '/tmp', messages: [...history, { role: 'user', content: coding ? codingPrompt : 'What is 6 times 7?' }],
@@ -145,12 +157,13 @@ async function run(seed: number, scenario: Scenario, providers: Provider[], adap
         if (before === dispatches) noDispatch++;
         // A caller backs off after pool exhaustion. Include that time in throughput.
         now += 1000;
-      }
+      } finally { if (http429 > previous429) requestsWith429++; }
     }
     const elapsedMs = now - start;
     return { policy: pool.routingPolicy(), requests, usable: latency.length, usableBySource, elapsedMs,
       usablePerMinute: latency.length * 60_000 / elapsedMs,
       p90SuccessMs: p90(latency), latency,
+      rejectedMs, waits, waitMs, maxWaitMs, blockedDispatches, requestsWith429, backoffMs: failed * 1000,
       dispatches, http429, failed, noDispatch, earlyRetries, recovered, incorrect, billingFailures, aliasCollisions, sharedEarlyRetries };
   } finally { await pool.close(); }
 }
@@ -243,10 +256,13 @@ function previousTrials(seeds: number[], distinct: boolean): Trial[] {
 }
 
 function aggregate(arms: Arm[]) {
-  const sum = (key: 'usable' | 'elapsedMs' | 'failed' | 'dispatches' | 'http429' | 'aliasCollisions' | 'sharedEarlyRetries' |
+  const sum = (key: 'requests' | 'waits' | 'waitMs' | 'blockedDispatches' | 'requestsWith429' | 'backoffMs' | 'rejectedMs' |
+    'usable' | 'elapsedMs' | 'failed' | 'dispatches' | 'http429' | 'aliasCollisions' | 'sharedEarlyRetries' |
     'incorrect' | 'billingFailures' | 'earlyRetries' | 'noDispatch' | 'recovered') =>
     arms.reduce((total, arm) => total + arm[key], 0);
-  return { verified: sum('usable'), elapsedMs: sum('elapsedMs'), verifiedPerHour: sum('usable') * 3600000 / sum('elapsedMs'),
+  return { requests: sum('requests'), waits: sum('waits'), waitMs: sum('waitMs'), maxWaitMs: Math.max(...arms.map(arm => arm.maxWaitMs)),
+    rejectedMs: sum('rejectedMs'), blockedDispatches: sum('blockedDispatches'), requestsWith429: sum('requestsWith429'), backoffMs: sum('backoffMs'),
+    verified: sum('usable'), elapsedMs: sum('elapsedMs'), verifiedPerHour: sum('usable') * 3600000 / sum('elapsedMs'),
     p90Ms: p90(arms.flatMap(arm => arm.latency)), failed: sum('failed'), dispatches: sum('dispatches'),
     http429: sum('http429'), aliasCollisions: sum('aliasCollisions'), sharedEarlyRetries: sum('sharedEarlyRetries'), incorrect: sum('incorrect'),
     billingFailures: sum('billingFailures'), earlyRetries: sum('earlyRetries'), noDispatch: sum('noDispatch'), recovered: sum('recovered') };
@@ -284,11 +300,11 @@ function gainLowerBound(pairs: Pair[]) {
   return gains.sort((a, b) => a - b)[49]!;
 }
 
-export async function compareRelease(seeds = developmentSeeds, adaptive = false, { coordinated = false, distinct = false } = {}) {
+export async function compareRelease(seeds = developmentSeeds, adaptive = false, { paced = false, coordinated = paced, distinct = false } = {}) {
   if (!seeds.length || new Set(seeds).size !== seeds.length) throw new Error('Expected distinct seeds');
   const pairs: Pair[] = [];
   for (const trial of previousTrials(seeds, distinct)) {
-    pairs.push({ ...trial, candidate: await run(trial.seed, trial.scenario, trial.providers, adaptive, true, coordinated) });
+    pairs.push({ ...trial, candidate: await run(trial.seed, trial.scenario, trial.providers, adaptive, true, coordinated, paced) });
   }
   const summary = scenarios.flatMap(scenario => variants.map(variant => {
     const subset = pairs.filter(pair => pair.scenario === scenario && pair.variant === variant);
@@ -307,7 +323,7 @@ export async function compareRelease(seeds = developmentSeeds, adaptive = false,
     const pressure = summary.find(row => row.scenario === 'pressure' && row.variant === 'withoutTop')!;
     if (!(pressure.gainLower95 > 0)) blockers.push('no confirmed throughput gain without the leader');
   }
-  return { previousRevision, seeds, adaptive, coordinated, distinct, confirmation, passed: !blockers.length, blockers, summary, pairs };
+  return { previousRevision, seeds, adaptive, coordinated, paced, distinct, confirmation, passed: !blockers.length, blockers, summary, pairs };
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
@@ -318,7 +334,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     };
     const args = process.argv.slice(2);
     const mode = args[0]?.startsWith('--') ? args.shift() : undefined;
-    if (mode && !['--release', '--adaptive', '--coordinated', '--reference'].includes(mode)) throw new Error('Unknown benchmark mode');
+    if (mode && !['--release', '--adaptive', '--coordinated', '--paced', '--wait-only', '--reference'].includes(mode)) throw new Error('Unknown benchmark mode');
     const distinct = mode !== undefined && args[0] === '--distinct';
     if (distinct) args.shift();
     const seeds = args.map(Number);
@@ -327,9 +343,9 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     }
     if (mode === '--reference') {
       console.log(JSON.stringify(await referenceTrials(seeds, distinct)));
-    } else if (mode === '--release' || mode === '--adaptive' || mode === '--coordinated') {
+    } else if (mode === '--release' || mode === '--adaptive' || mode === '--coordinated' || mode === '--paced' || mode === '--wait-only') {
       const report = await compareRelease(seeds.length ? seeds : confirmationSeeds, mode === '--adaptive',
-        { coordinated: mode === '--coordinated', distinct });
+        { paced: mode === '--paced' || mode === '--wait-only', coordinated: mode === '--coordinated' || mode === '--paced', distinct });
       console.log(JSON.stringify(report, (key, value) => key === 'latency' ? undefined : value, 2));
       if (!report.passed) process.exitCode = 1;
     } else {
