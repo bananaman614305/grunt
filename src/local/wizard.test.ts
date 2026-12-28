@@ -470,7 +470,7 @@ it('leaves explicit sources out of default setup and add with the data-sharing o
   try {
     const first = stubActions([], { approveDataSharing });
     await wizard(undefined, first);
-    const extraPolicies = registryDataSharingPolicies(bundledRuntimeRegistry);
+    const extraPolicies = registryDataSharingPolicies(legacyKiloRegistry);
     const others = defaultIds().filter(id => !dataSharingPolicies([id], extraPolicies).some(entry => entry.approval === 'explicit' || entry.approval === 'material'));
     expect(first.installService).toHaveBeenCalledWith(others, expect.anything());
     expect(others).toContain(first.setupFallbacks.mock.calls[0]?.[0].adapters?.[0]);
