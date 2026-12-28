@@ -470,7 +470,7 @@ it('leaves explicit sources out of default setup and add with the data-sharing o
   try {
     const first = stubActions([], { approveDataSharing });
     await wizard(undefined, first);
-    const extraPolicies = registryDataSharingPolicies(bundledRuntimeRegistry);
+    const extraPolicies = registryDataSharingPolicies(legacyKiloRegistry);
     const others = defaultIds().filter(id => !dataSharingPolicies([id], extraPolicies).some(entry => entry.approval === 'explicit' || entry.approval === 'material'));
     expect(first.installService).toHaveBeenCalledWith(others, expect.anything());
     expect(others).toContain(first.setupFallbacks.mock.calls[0]?.[0].adapters?.[0]);
@@ -541,14 +541,14 @@ it.each(['antseed-vikey', 'cloudflare'])('adds the local %s source without an un
 it.each([['quota', 'quota exhausted'], ['timeout', 'provider timed out']] as const)(
   'reports a configured route when its first completion fails with %s', async (code, reason) => {
     const complete = vi.fn(async () => { throw new SourceError(code, 'synthetic completion failure'); });
-    const live = await service(new Sources([fake('exaone', complete)]));
+    const live = await service(new Sources([fake('cheapllm', complete)]));
     const check: typeof checkFallbackServices = (unavailable, _port, notify, ids, wait) =>
       checkFallbackServices(unavailable, live.port, notify, ids, wait);
     const actions = stubActions([], { checkFallbackServices: check });
     const output = vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
     try {
-      await wizard('exaone', actions);
-      expect(actions.installService).toHaveBeenCalledWith(expect.arrayContaining(['exaone']), { registry: legacyKiloRegistry });
+      await wizard('cheapllm', actions);
+      expect(actions.installService).toHaveBeenCalledWith(expect.arrayContaining(['cheapllm']), { registry: legacyKiloRegistry });
       expect(output.mock.calls.map(([chunk]) => String(chunk)).join('')).toContain(`configured (${reason})`);
       expect(complete).toHaveBeenCalledOnce();
     } finally { await live.close(); }

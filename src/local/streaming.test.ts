@@ -450,7 +450,7 @@ it.each(['kilo', 'runcrate'])('cuts off an open %s stream after its first token'
 });
 
 it('fails over from an SSE stream sending only keepalives and skips it on client retries', async () => {
-  const adapter = legacyKiloRegistry.adapters.find(entry => entry.id === 'exaone')!;
+  const adapter = legacyKiloRegistry.adapters.find(entry => entry.id === 'cheapllm')!;
   const model = 'deepseek-v4.1-flash-1017';
   const registry = admitListed({
     ...legacyKiloRegistry,
@@ -475,7 +475,7 @@ it('fails over from an SSE stream sending only keepalives and skips it on client
   const primary = new DeclarativeApi(adapter.id, {
     registry: () => registry,
     now: () => Date.parse('2026-12-09T00:00:00Z'),
-    loadGrant: async () => ({ base_url: 'https://api.exaone.ai', token: 'fixture-token' }),
+    loadGrant: async () => ({ base_url: 'https://cheapllm.shop', token: 'fixture-token' }),
     fetcher: async (_url, init) => init?.method === 'POST' ? stall()
       : Response.json({ data: [{ id: model, context_length: 262144 }] })
   });
