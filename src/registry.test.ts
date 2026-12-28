@@ -1038,7 +1038,7 @@ it('validates structural candidate blockedGate walls, explicitly forbids captcha
 
 it('enforces dynamic catalog selection without hardcoded model lists on active catalog-backed adapters', () => {
   expect(catalogPolicyErrors(bundledRegistry)).toEqual([]);
-  for (const id of ['opencode', 'freepi', 'openference', 'darus', 'millionseek', 'cheapllm', 'runcrate', 'beatapi', 'numes', 'exaone', 'orcarouter']) {
+  for (const id of ['opencode', 'freepi', 'openference', 'darus', 'millionseek', 'runcrate', 'beatapi', 'numes', 'exaone', 'orcarouter']) {
     const adapter = bundledRegistry.adapters.find(entry => entry.id === id);
     expect(adapter, id).toBeDefined();
     expect(adapter?.model, id).toBeUndefined();
@@ -1148,7 +1148,9 @@ it('projects --publish-v10 for both released v10 clients and current unified-sco
   expect(projected.adapters.find(a => a.id === 'freepi')?.modelFamilies).toEqual(['DeepSeek V4.1 Flash']);
   expect(projected.adapters.find(a => a.id === 'mistral-vibe')?.modelFamilies).toEqual(['GLM 5.3 Flash']);
   expect(projected.adapters.find(a => a.id === 'perch')?.modelFamilies).toEqual(['DeepSeek V4.1 Flash']);
-  expect(projected.adapters.find(a => a.id === 'cheapllm')?.modelFamilies).toBe('scored');
+  expect(projected.adapters.find(a => a.id === 'orcarouter')?.modelFamilies).toBe('scored');
+  expect(projected.adapters.find(a => a.id === 'cheapllm')).toBeUndefined();
+  expect(projected.retired).toContain('cheapllm');
   expect(projected.adapters.find(a => a.id === 'zro')?.modelFamilies).toBeUndefined();
   expect(projected.adapters.find(a => a.id === 'cloudflare')?.model).toBe('@cf/google/gemma-4-26b-a4b-it');
 

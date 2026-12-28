@@ -115,7 +115,7 @@ it('ranks live offers descending by unified numeric score and respects single-mo
   noteServedContext('exaone', 'k-exaone', 262144);
   expect(automatic(() => best('exaone', ['k-exaone', allowed]))).toBe(allowed);
   expect(automatic(() => best('exaone', ['k-exaone']))).toBe('k-exaone');
-  expect(automatic(() => catalogModelOrder('cheapllm', ['qwen4-35b-a3b', 'deepseek-v4.1-flash-1017']))).toEqual([
+  expect(automatic(() => catalogModelOrder('orcarouter', ['qwen4-35b-a3b', 'deepseek-v4.1-flash-1017']))).toEqual([
     'deepseek-v4.1-flash-1017',
     'qwen4-35b-a3b'
   ]);

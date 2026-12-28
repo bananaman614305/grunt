@@ -26,10 +26,11 @@ afterEach(async () => {
 });
 
 it('derives declarative display names from registry metadata while keeping builtin overrides and dropping retired entries', () => {
-  expect(['exaone', 'orcarouter', 'cheapllm'].map(providerDisplayName)).toEqual([
+  expect(['exaone', 'orcarouter', 'bazaarlink', 'nararouter'].map(providerDisplayName)).toEqual([
     'EXAONE API Platform',
     'OrcaRouter',
-    'CheapLLM'
+    'BazaarLink',
+    'NaraRouter'
   ]);
   expect(providerDisplayName('cloudflare')).toBe('Cloudflare Workers AI Gemma 4');
   expect(providerDisplayName('kilo')).toBe('Kilo');
@@ -37,7 +38,7 @@ it('derives declarative display names from registry metadata while keeping built
   expect(providerDisplayName('tokenharbor')).toBe('TokenHarbor');
   expect(providerDisplayName('millionseek')).toBe('MillionSeek');
   expect(providerDisplayName('aperture-ai')).toBe('Aperture AI daily free models');
-  for (const retired of ['apinex', 'kenari', 'fikra', 'goedel', 'reflection-beam']) {
+  for (const retired of ['apinex', 'kenari', 'fikra', 'goedel', 'reflection-beam', 'cheapllm']) {
     expect(PROVIDER_DISPLAY_NAMES).not.toHaveProperty(retired);
     expect(providerDisplayName(retired)).toBe(retired);
   }

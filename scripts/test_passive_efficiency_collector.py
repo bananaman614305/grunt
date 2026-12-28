@@ -357,7 +357,7 @@ class PassiveCollectorTests(unittest.TestCase):
         builtin_ids = set(re.findall(r"^\s*(?:'([a-z0-9-]+)'|([a-z0-9-]+))\s*:\s*\{", builtin_match.group(1), re.M))
         shipped_ids = {(a or b) for a, b in builtin_ids} - disabled
 
-        historical_providers = {'codex'}
+        historical_providers = {'codex', 'cheapllm'}
         active_ids = {entry['id'] for entry in adapters['adapters']} | {entry['id'] for entry in v5_apps['adapters']}
         self.assertEqual(collector.PROVIDERS, active_ids | shipped_ids | historical_providers)
 

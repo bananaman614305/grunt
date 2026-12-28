@@ -679,10 +679,9 @@ describe('two-speed eviction and retired catalog re-entry', () => {
 
     // Public /v1/models lists paid list pricing for Runcrate, which uses account-level billingChecks (zeroPriceCheck: "none").
     // Runcrate's DeepSeek offer stays covered by its account entitlement, while models_catalog (openference) and
-    // zeroPriceCheck: "none" routes without billingChecks (exaone, cheapllm) retire on paid-only catalogs.
+    // zeroPriceCheck: "none" routes without billingChecks (exaone) retire on paid-only catalogs.
     const [openferenceModel] = healthyAdapterCatalog(registry.adapters.find(a => a.id === 'openference')!).models;
     const [exaoneModel] = healthyAdapterCatalog(registry.adapters.find(a => a.id === 'exaone')!).models;
-    const cheapllmModel = 'qwen4-35b-a3b';
     const paidCatalogSweep = await scan(
       registry,
       {},
@@ -698,14 +697,11 @@ describe('two-speed eviction and retired catalog re-entry', () => {
         if (target.id === 'exaone') {
           return { status: 'ok', http: 200, models: [exaoneModel], free: [], paid: [exaoneModel] };
         }
-        if (target.id === 'cheapllm') {
-          return { status: 'ok', http: 200, models: [cheapllmModel], free: [], paid: [cheapllmModel] };
-        }
         return healthyAdapterCatalog(target);
       }
     );
 
-    expect(paidCatalogSweep.retirements.map((r: { route: string }) => r.route).sort()).toEqual(['cheapllm', 'exaone', 'openference']);
+    expect(paidCatalogSweep.retirements.map((r: { route: string }) => r.route).sort()).toEqual(['exaone', 'openference']);
     expect(registry.adapters.some(a => a.id === 'runcrate')).toBe(true);
     expect(registry.retired).not.toContain('runcrate');
 
