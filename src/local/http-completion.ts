@@ -303,7 +303,7 @@ function decodeJson(body: Record<string, unknown>, response: Response, source: s
   if (decode.modelMismatch && mismatch()) throw decode.modelMismatch();
   if (body.error && hasPromptPolicySignal(body.error)) throw new PromptPolicyRefusal(`${source} refused the prompt`);
   if (!decode.modelMismatch && mismatch()) throw new SourceError('upstream', `${source} ${decode.mismatchMessage ?? 'returned unexpected model'}`);
-  observeServedModel(body.model);
+  observeServedModel(body.model, 'response');
   const usage = object(body.usage);
   decode.body?.(body);
   decode.usage?.(usage, false);

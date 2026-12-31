@@ -11,7 +11,9 @@ import { createClient } from '@libsql/client';
 import { ID_PATTERN } from '../registry.js';
 import { DiagnosticsStore } from './diagnostics.js';
 import { aggregateDiagnosticMetrics } from './diagnostic-metrics.js';
-import { diagnosticFetch, diagnosticIdentifier, recordAttemptFailure, sanitizeDiagnosticEvent, sanitizeSafeDiagnosticMetadata, withDiagnosticContext } from './diagnostic-types.js';
+import { readOpenAiStream } from './openai-stream.js';
+import { selectedReply } from './selected-chat.js';
+import { diagnosticFetch, diagnosticIdentifier, observeAttemptDispatch, observeServedModel, recordAttemptFailure, sanitizeDiagnosticEvent, sanitizeSafeDiagnosticMetadata, withDiagnosticContext } from './diagnostic-types.js';
 import type { DiagnosticEvent } from './diagnostic-types.js';
 import { Sources, SourceError, preventReplay } from './source.js';
 import type { ModelRequest, Source, Completion } from './source.js';
@@ -300,6 +302,57 @@ it('correlates failed HTTP attempts, automatic fallback, final delivery and safe
   expect(events.find(item => item.type === 'request.output')).toMatchObject({ source: 'good' });
   expect(JSON.stringify(events)).not.toMatch(/SECRET|Bearer|egress\.example|\/private/);
   expect((await value.summary()).attempts).toMatchObject({ total: 2, succeeded: 1, failed: 1, inputTokens: 150, outputTokens: 12, unknownInput: 1 });
+});
+
+it.each([
+  ['dispatch', 'dispatch'], ['adapter', 'adapter'], ['local', 'adapter'], ['json', 'response'], ['stream', 'response'],
+  ['repeated', 'response'], ['retried', 'dispatch'], ['rotated', 'mixed'], ['conflict', 'mixed'], ['unsafe', 'mixed']
+])('tracks how a successful %s attempt got its model label', async (scenario, evidence) => {
+  const sink = await store(), model = 'deepseek-v4.1-flash';
+  const pool = new Sources([source('good', async (_, signal) => {
+    observeAttemptDispatch({ model });
+    if (scenario === 'adapter') return { text: 'ok', servedModel: model };
+    if (scenario === 'local') observeServedModel(model);
+    if (scenario === 'dispatch' || scenario === 'local') return { text: 'ok' };
+    if (scenario === 'stream') {
+      const data = { model, choices: [{ index: 0, delta: { content: 'ok' }, finish_reason: 'stop' }] };
+      return readOpenAiStream(new Response(`data: ${JSON.stringify(data)}\n\ndata: [DONE]\n\n`, { headers: { 'content-type': 'text/event-stream' } }), model, signal);
+    }
+    const selected = (id: string) => selectedReply('good', {
+      model: id, choices: [{ message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }]
+    }, request, value => value === id);
+    const completion = selected(model);
+    if (scenario === 'retried') {
+      observeAttemptDispatch({ model });
+      return { text: 'ok' };
+    }
+    if (scenario === 'rotated') {
+      observeAttemptDispatch({ model: 'alternative' });
+      return selected('alternative');
+    }
+    if (scenario === 'conflict') selected('alternative');
+    if (scenario === 'unsafe') selected('https://private.example');
+    if (scenario === 'repeated') selected(model);
+    return completion;
+  })]);
+  pool.setDiagnostics(sink);
+  try {
+    expect((await pool.complete(request, new AbortController().signal)).text).toBe('ok');
+    const events = (await sink.list()).events;
+    expect(events.find(e => e.type === 'attempt.finish')).toMatchObject({
+      outcome: 'passed', model: scenario === 'rotated' ? 'alternative' : model, modelEvidence: evidence
+    });
+    expect(events.filter(e => e.modelEvidence)).toHaveLength(1);
+    expect(JSON.stringify(events)).not.toContain('private.example');
+  } finally { await pool.close(); }
+});
+
+it('limits model evidence to a labelled successful attempt and the defined categories', () => {
+  const base = event({ model: 'deepseek-v4.1-flash' });
+  expect(sanitizeDiagnosticEvent({ ...base, modelEvidence: 'response' })).toMatchObject({ modelEvidence: 'response' });
+  for (const patch of [{ modelEvidence: 'SECRET' }, { type: 'request.finish' }, { outcome: 'failed' }, { model: 'private label' }]) {
+    expect(sanitizeDiagnosticEvent({ ...base, modelEvidence: 'response', ...patch })).not.toHaveProperty('modelEvidence');
+  }
 });
 
 it('keeps concurrent requests in independent contexts', async () => {
@@ -973,6 +1026,8 @@ it('upgrades pre-existing diagnostics.db indexes and protects user lifecycle cha
     expect(indexes).toContain('diagnostic_events_user_request_lifecycle');
     expect(indexes).toContain('diagnostic_events_maintenance_skipped');
     expect(indexes).toContain('diagnostic_events_eviction');
+    const keys = await checkDb.execute('PRAGMA index_info(diagnostic_events_eviction)');
+    expect(keys.rows.map(row => row.name)).toEqual([null, 'seq', null]);
     expect(indexes).not.toContain('diagnostic_events_request_lifecycle');
     expect(indexes).not.toContain('diagnostic_events_eviction_v2');
   } finally { checkDb.close(); }

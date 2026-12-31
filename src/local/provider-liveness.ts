@@ -19,7 +19,12 @@ export const withProviderLiveness = <T>(hooks: ProviderLiveness, work: () => T) 
 export const providerLiveness = () => liveness.getStore();
 
 export function abortable<T>(operation: Promise<T> | (() => Promise<T>), signal: AbortSignal): Promise<T> {
-  if (signal.aborted) return Promise.reject(signal.reason);
+  if (signal.aborted) {
+    // An eager operation may have triggered the abort during dispatch.
+    // Observe its rejection even though the caller already has a reason.
+    if (typeof operation !== 'function') void operation.catch(() => {});
+    return Promise.reject(signal.reason);
+  }
   return new Promise<T>((resolve, reject) => {
     const onAbort = () => reject(signal.reason);
     signal.addEventListener('abort', onAbort, { once: true });
