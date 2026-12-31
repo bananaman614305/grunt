@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+## 0.10.92 — 2026-12-31
+
+- Reduce SQLite work on busy installations by batching diagnostic writes and indexing retention checks. Existing event limits still apply.
+- Handle late provider errors when cancellation reaches the router while a request is starting. This prevents an unhandled rejection from stopping the daemon.
+- Record whether a successful attempt's model label came from a response, an adapter or the requested model. Flag conflicting evidence. The [local coverage guide](docs/deepseek-coverage.md) explains how to analyze complete coding days with the repository's offline tools.
+- Scope provider cooldowns more precisely and add opt-in recovery controls and provider-loss benchmarks (#614, #615, #616, #617).
+- Remove the paid-only CheapLLM route from the active registry (#618).
+
 ## 0.10.91 — 2026-12-26
 
 - Admit the opted-in IFM K2 Horizon route after its attested three-task coding qualification. Other routes keep their existing model scores.

@@ -927,6 +927,8 @@ export class SourceStatus {
       try {
         const result = await withAttemptStream(source.id, () => this.observedComplete(source, request, signal, guard, output)), ending = endingOf(result);
         const model = answeredModel.get(result);
+        const modelEvidence = attemptModel.mixed ? 'mixed' : attemptModel.label
+          ?? (isDiagnosticModel(result.servedModel) ? 'adapter' : 'dispatch');
         const cachedInputTokens = validCachedInputTokens(result.cachedInputTokens, result.inputTokens);
         const reasoningTokens = validReasoningTokens(result.reasoningTokens ?? ending?.reasoningTokens);
         this.diagnostics!.record({ ...sanitizeSafeDiagnosticMetadata(result.diagnostics), ...base, id: randomUUID(), at: this.now(), type: 'attempt.finish', codingToolTurn,
@@ -938,7 +940,7 @@ export class SourceStatus {
           outcome: signal.aborted ? 'cancelled' : 'passed', durationMs: Math.max(0, performance.now() - startedMono),
           responseBytes: completionResponseBytes(result),
           ...(lastProgressAt === undefined ? {} : { lastProgressAt }),
-          ...(model ? { model } : {}),
+          ...(model ? { model } : {}), ...(model && !signal.aborted ? { modelEvidence } : {}),
           ...(typeof result.free === 'boolean' ? { free: result.free } : {}),
           ...(result.finishReason === 'length' ? { failureReason: 'length' } : {}),
           ...(result.inputTokens === undefined ? {} : { inputTokens: result.inputTokens }),

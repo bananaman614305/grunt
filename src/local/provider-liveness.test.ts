@@ -9,7 +9,7 @@ import { join } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
 import { Sources, SourceError, emitStreamReasoning, emitStreamText } from './source.js';
 import type { Completion, ModelRequest, Source } from './source.js';
-import { PROVIDER_TIMING, providerLiveness } from './provider-liveness.js';
+import { PROVIDER_TIMING, abortable, providerLiveness } from './provider-liveness.js';
 import { diagnosticFetch } from './diagnostic-types.js';
 import { readOpenAiStream } from './openai-stream.js';
 import { ATTEMPT_ACCEPTANCE_MS, MAX_FAILED_ATTEMPT_BUDGET_MS, RECOVERY_TOOL_PRE_COMMIT_STALL_MS, TOOL_PRE_COMMIT_STALL_MS } from './routing.js';
@@ -74,6 +74,18 @@ it.each([false, true])('an accepted source may answer after the acceptance deadl
     new Set(), { acceptanceMs: 20, silenceMs: 200 });
   expect(await pool.complete(request, new AbortController().signal)).toEqual({ text: 'slow but healthy' });
   expect(after.complete).not.toHaveBeenCalled();
+});
+
+it('observes an already started request when the caller aborted before handing over its promise', async () => {
+  const reason = new Error('caller stopped');
+  const signal = AbortSignal.abort(reason);
+  const lazy = vi.fn(async () => 'unused');
+  await expect(abortable(lazy, signal)).rejects.toBe(reason);
+  expect(lazy).not.toHaveBeenCalled();
+  await expect(abortable(Promise.resolve('late'), signal)).rejects.toBe(reason);
+  await expect(abortable(Promise.reject(new Error('late upstream failure')), signal)).rejects.toBe(reason);
+  // Let any unhandled rejection reach the test runner.
+  await new Promise<void>(resolve => setImmediate(resolve));
 });
 
 it('caller cancellation is not a source failure', async () => {

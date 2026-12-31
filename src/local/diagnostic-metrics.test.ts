@@ -1,4 +1,4 @@
-import { afterEach, expect, it } from 'vitest';
+import { afterEach, expect, it, vi } from 'vitest';
 import { randomUUID } from 'node:crypto';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -10,7 +10,7 @@ import { createClient } from '@libsql/client';
 import { DiagnosticsStore } from './diagnostics.js';
 import { sanitizeDiagnosticEvent } from './diagnostic-types.js';
 import type { DiagnosticEvent } from './diagnostic-types.js';
-import { aggregateDiagnosticMetrics, DIAGNOSTIC_LATENCY_BOUNDS_MS, DIAGNOSTIC_METRIC_MAX_SEEN, DIAGNOSTIC_METRIC_MAX_SERIES_PER_HOUR } from './diagnostic-metrics.js';
+import { type DiagnosticMetricBucket, recordDiagnosticMetrics, aggregateDiagnosticMetrics, DIAGNOSTIC_LATENCY_BOUNDS_MS, DIAGNOSTIC_METRIC_MAX_SEEN, DIAGNOSTIC_METRIC_MAX_SERIES_PER_HOUR, DIAGNOSTIC_METRIC_MAX_ROWS, pruneDiagnosticMetrics } from './diagnostic-metrics.js';
 import { analyzeCacheStats } from './ui-format.js';
 
 const paths: string[] = [], stores: DiagnosticsStore[] = [];
@@ -54,6 +54,32 @@ it('commits raw events and metrics atomically and preserves an existing database
   value.record(event()); await value.flush();
   expect(value.health()).toMatchObject({ available: true, droppedEvents: 1 });
   db.close();
+});
+
+it('coalesces usage from the same turn and flushes it before close returns', async () => {
+  const { value, path } = await open();
+  const requestId = randomUUID(), attemptId = randomUUID();
+  value.record(event({ requestId, attemptId, type: 'attempt.finish', inputTokens: 10, outputTokens: 2 }));
+  // A continuation in the same event-loop turn can still supply usage before writing.
+  await Promise.resolve().then(() => {}).then(() => {});
+  value.recordAttemptUsage(requestId, attemptId, { inputTokens: 20, outputTokens: 3 }, 'response');
+  value.recordAttemptUsage(requestId, attemptId, { inputTokens: 20, outputTokens: 3 }, 'response');
+  await value.close();
+
+  const reopened = (await open(path)).value;
+  expect((await reopened.list()).events).toMatchObject([{ type: 'attempt.finish', inputTokens: 30, outputTokens: 5 }]);
+  expect((await reopened.metrics()).buckets).toMatchObject([{ count: 1, inputTokens: 30, outputTokens: 5 }]);
+});
+
+it('starts full diagnostic batches during a chain of microtasks without waiting for a timer', async () => {
+  const { value } = await open();
+  for (let i = 0; i < 1100; i++) {
+    value.record(event());
+    await Promise.resolve();
+  }
+  await value.flush();
+  expect(value.health()).toMatchObject({ available: true, queued: 0, droppedEvents: 0 });
+  expect((await value.metrics()).buckets).toMatchObject([{ count: 1100 }]);
 });
 
 it('persists queue overflow and buffered observation loss across restart', async () => {
@@ -148,6 +174,82 @@ it('bounds the retained ID ledger and refuses to recount IDs below its explicit 
   expect(result.coverage.droppedLateEvents).toBe(1);
   expect(result.buckets.reduce((sum, row) => sum + row.count, 0)).toBe(2);
   db.close();
+});
+
+it('merges many distinct series in bounded writes and keeps duplicate IDs out of the totals', async () => {
+  const { value, path } = await open();
+  await value.close();
+  const db = createClient({ url: pathToFileURL(join(path, 'diagnostics.db')).href });
+  const tx = await db.transaction('write');
+  try {
+    const make = (n: number) => event({ type: 'attempt.finish', source: 'series-' + n, durationMs: n,
+      inputTokens: 200 + n, outputTokens: n, cachedInputTokens: n });
+    const first = Array.from({ length: 137 }, (_, i) => make(i));
+    const second = Array.from({ length: 137 }, (_, i) => make(i + 50));
+    const calls = vi.spyOn(tx, 'execute');
+    const writes = () => calls.mock.calls.filter(([statement]) => typeof statement !== 'string'
+      && statement.sql.startsWith('INSERT INTO diagnostic_metric_hours')).length;
+    await recordDiagnosticMetrics(tx, [...first, first[0]!], start + 10000);
+    expect(writes()).toBeLessThanOrEqual(3);
+    const before = writes();
+    await recordDiagnosticMetrics(tx, first, start + 10000);
+    expect(writes()).toBe(before);
+    await recordDiagnosticMetrics(tx, second, start + 10000);
+    expect(writes() - before).toBeLessThanOrEqual(3);
+    const rows = await tx.execute('SELECT data FROM diagnostic_metric_hours');
+    expect(rows.rows).toHaveLength(187);
+    for (const row of rows.rows) {
+      const bucket = JSON.parse(String(row.data)) as DiagnosticMetricBucket;
+      const n = Number(bucket.dimensions.source?.slice('series-'.length));
+      const count = n >= 50 && n < 137 ? 2 : 1;
+      expect(bucket.count).toBe(count);
+      expect(bucket.durationSumMs).toBe(n * count);
+      expect(bucket.durationMaxMs).toBe(n);
+      expect(bucket.durationHistogram.reduce((total, x) => total + x, 0)).toBe(count);
+      expect(bucket.inputTokens).toBe((200 + n) * count);
+      expect(bucket.outputTokens).toBe(n * count);
+      expect(bucket.cachedInputTokens).toBe(n * count);
+    }
+    expect((await tx.execute('SELECT count(*) AS n FROM diagnostic_metric_seen')).rows[0]?.n).toBe(274);
+  } finally { await tx.rollback(); tx.close(); db.close(); }
+});
+
+it('uses the newest expired timestamp across independent age and sparse sequence cutoffs', async () => {
+  const { value, path } = await open();
+  await value.close();
+  const db = createClient({ url: pathToFileURL(join(path, 'diagnostics.db')).href });
+  const tx = await db.transaction('write');
+  try {
+    await tx.execute({ sql: `INSERT INTO diagnostic_metric_seen(seq,id,at) VALUES
+      (1,'overflow',?), (2,'old',?), (4,'tie',?), (?,'late',?), (?,'new',?)`,
+      args: [start + 2000, start - 31 * 86400000, start + 2000, DIAGNOSTIC_METRIC_MAX_SEEN, start + 1,
+        DIAGNOSTIC_METRIC_MAX_SEEN + 1, start + 2001] });
+    await pruneDiagnosticMetrics(tx, start + 10000);
+    expect((await tx.execute('SELECT id FROM diagnostic_metric_seen')).rows.map(row => row.id)).toEqual(['new']);
+    await pruneDiagnosticMetrics(tx, start);
+    expect((await tx.execute("SELECT value FROM diagnostic_metric_meta WHERE key='deduplication_floor'")).rows[0]?.value)
+      .toBe(String(start + 2001));
+  } finally { await tx.rollback(); tx.close(); db.close(); }
+});
+
+it('removes the entire boundary hour only after the metric row cap is exceeded', async () => {
+  const { value, path } = await open();
+  await value.close();
+  const db = createClient({ url: pathToFileURL(join(path, 'diagnostics.db')).href });
+  const tx = await db.transaction('write');
+  try {
+    await tx.execute({ sql: `WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM n WHERE i+1<?)
+      INSERT INTO diagnostic_metric_hours(hour,series,data) SELECT ?-(i/100)*3600000,'s'||(i%100),'{}' FROM n`,
+      args: [DIAGNOSTIC_METRIC_MAX_ROWS, start] });
+    await pruneDiagnosticMetrics(tx, start);
+    const count = async () => (await tx.execute('SELECT count(*) AS n FROM diagnostic_metric_hours')).rows[0]?.n;
+    expect(await count()).toBe(DIAGNOSTIC_METRIC_MAX_ROWS);
+    await tx.execute({ sql: "INSERT INTO diagnostic_metric_hours VALUES(?,'extra','{}')", args: [start] });
+    await pruneDiagnosticMetrics(tx, start);
+    expect(await count()).toBe(DIAGNOSTIC_METRIC_MAX_ROWS - 99);
+    expect((await tx.execute('SELECT min(hour) AS first FROM diagnostic_metric_hours')).rows[0]?.first)
+      .toBe(start - (DIAGNOSTIC_METRIC_MAX_ROWS / 100 - 2) * 3600000);
+  } finally { await tx.rollback(); tx.close(); db.close(); }
 });
 
 it('attributes trusted runtime versions and limits work metadata to safe enums and UUIDs', async () => {

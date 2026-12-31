@@ -14,7 +14,7 @@ export function selectedReply(id: string, payload: unknown, request: ModelReques
   if (!exactModel(body.model) || message.refusal || (message.tool_calls != null && !Array.isArray(message.tool_calls))) {
     throw new SourceError('upstream', `${id} returned an unexpected model or completion`);
   }
-  observeServedModel(body.model);
+  observeServedModel(body.model, 'response');
   const reply = decodeOpenAiChoice(choice, message, usage, {
     requireText: true,
     rejectEmptyToolFinish: true,

@@ -222,7 +222,7 @@ export async function readOpenAiStream(response: Response, model: string | undef
     if (chunk.model !== undefined) {
       if (checkModel && !checkModel(chunk.model)) throw invalid('completion_model', 'Unexpected model');
       seenModel = true;
-      observeServedModel(chunk.model);
+      observeServedModel(chunk.model, 'response');
     }
     if (done) {
       if (Array.isArray(chunk.choices)) {

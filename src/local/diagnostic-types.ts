@@ -5,6 +5,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import { quotaRetryAfter, TRANSIENT_RETRY_WINDOW_SECONDS } from './quota-timing.js';
 
+const modelEvidence = ['response', 'adapter', 'dispatch', 'mixed'] as const;
 export const detailTypes = ['request.output', 'request.first_text', 'request.first_tool', 'attempt.failure', 'route.eligible', 'route.shadow', 'account.available'] as const;
 export const observationTypes = ['request.input', 'request.phase', 'attempt.progress', 'attempt.queue', 'attempt.dequeue', 'attempt.dispatch'] as const;
 export const traceDetailTypes = new Set<string>([...detailTypes, ...observationTypes]);
@@ -106,6 +107,8 @@ export type RequestComposition = Record<typeof requestCompositionFields[number],
 export interface DiagnosticEvent extends SafeDiagnosticMetadata {
   version: 1; id: string; at: number; type: typeof diagnosticTypes[number]; requestId: string;
   kind: typeof diagnosticKinds[number]; seq?: number; attemptId?: string; source?: string; model?: string;
+  // How a successful attempt got its model label. A response field can echo an alias.
+  modelEvidence?: typeof modelEvidence[number];
   outcome?: typeof diagnosticOutcomes[number]; durationMs?: number;
   errorCode?: typeof diagnosticErrors[number]; retryAfterSeconds?: number; inputTokens?: number; cachedInputTokens?: number; outputTokens?: number; free?: boolean;
   // Content-free reply ending on a successful attempt.finish: mapped finish_reason, whether the reply held tool calls, reasoning tokens when reported.
@@ -204,7 +207,7 @@ export interface DiagnosticContext {
   toolChoiceEvidence?: { allConstrained?: boolean };
   providerAccepted?: () => void;
   providerDispatched?: () => void;
-  attemptModel?: { dispatched?: string; served?: string };
+  attemptModel?: { dispatched?: string; served?: string; mixed?: boolean; label?: 'response' | 'adapter' | 'mixed' };
   requestId: string;
   kind: typeof diagnosticKinds[number];
   attemptId?: string;
@@ -288,6 +291,9 @@ export function sanitizeDiagnosticEvent(input: unknown): DiagnosticEvent | null 
   if (typeof v.source === 'string' && diagnosticIdentifier.test(v.source) && !secret.test(v.source)) result.source = v.source;
   if (isDiagnosticModel(v.model)) result.model = v.model;
   if (member(diagnosticOutcomes, v.outcome)) result.outcome = v.outcome;
+  if (result.type === 'attempt.finish' && result.outcome === 'passed' && result.model && member(modelEvidence, v.modelEvidence)) {
+    result.modelEvidence = v.modelEvidence;
+  }
   if (member(diagnosticErrors, v.errorCode)) result.errorCode = v.errorCode;
   if (member(diagnosticReasons, v.reason)) result.reason = v.reason;
   if (result.type === 'attempt.failure' && typeof v.replaySafe === 'boolean') result.replaySafe = v.replaySafe;
@@ -358,7 +364,11 @@ export function observeAttemptDispatch({ maxOutputTokens, constrained = false, .
   const current = currentDiagnosticContext();
   current?.providerDispatched?.();
   if (current?.attemptModel) {
+    const previous = current.attemptModel;
+    if (!isDiagnosticModel(details.model) || previous.dispatched && previous.dispatched !== details.model ||
+        previous.served && previous.served !== details.model) previous.mixed = true;
     delete current.attemptModel.served;
+    delete current.attemptModel.label;
     if (isDiagnosticModel(details.model)) current.attemptModel.dispatched = details.model;
     else delete current.attemptModel.dispatched;
   }
@@ -370,9 +380,17 @@ export function observeAttemptDispatch({ maxOutputTokens, constrained = false, .
     requestId: current.requestId, kind: current.kind, attemptId: current.attemptId });
 }
 
-export function observeServedModel(value: unknown) {
+export function observeServedModel(value: unknown, from: 'response' | 'adapter' = 'adapter') {
   const model = currentDiagnosticContext()?.attemptModel;
-  if (model && model.served === undefined && isDiagnosticModel(value)) model.served = value;
+  if (!model || value === undefined) return;
+  if (!isDiagnosticModel(value)) {
+    // A non-public field must never be copied into diagnostics or counted as evidence.
+    model.label = 'mixed';
+    return;
+  }
+  if (model.served && value !== model.served) model.mixed = true;
+  model.served ??= value;
+  model.label = model.label && model.label !== from ? 'mixed' : from;
 }
 
 /** The existing queue owns order. Sample it when observing rather than maintaining a second queue. */

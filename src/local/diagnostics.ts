@@ -53,6 +53,7 @@ const userRequestLifecycleMarkers = `type IN ('request.start','request.finish') 
   THEN json_extract(data,'$.kind')='user' END`;
 const userAttemptMarkers = `type IN ('attempt.start','attempt.finish') AND CASE WHEN json_valid(data)
   THEN json_extract(data,'$.kind')='user' AND json_extract(data,'$.attemptId') IS NOT NULL END`;
+const lifecycleGroup = `CASE WHEN ${userRequestLifecycleMarkers} THEN 1 WHEN ${userAttemptMarkers} THEN 2 ELSE 0 END`;
 const maintenanceSkippedMarkers = `incident=0 AND outcome='skipped' AND CASE WHEN json_valid(data)
   THEN json_extract(data,'$.kind')='maintenance' END`;
 const diagnosticBatchSize = 64;
@@ -82,7 +83,6 @@ async function initializeIncidentRetention(tx: Transaction) {
           OR (CASE WHEN json_valid(data) THEN json_extract(data,'$.failureReason') END)='length')
           OR sum(type='attempt.start')>1
       );
-      CREATE INDEX diagnostic_events_eviction ON diagnostic_events(${evictionPriority},seq);
       CREATE INDEX diagnostic_events_incidents ON diagnostic_events(request_id) WHERE incident=1;
       CREATE TRIGGER diagnostic_events_mark_incident AFTER INSERT ON diagnostic_events
       WHEN NEW.outcome='failed' OR NEW.type='attempt.failure' OR json_extract(NEW.data,'$.failureReason')='length'
@@ -95,9 +95,13 @@ async function initializeIncidentRetention(tx: Transaction) {
       END;
     `);
   }
-  // Upgrade older journals to user-scoped lifecycle and skipped-maintenance eviction indexes.
+  // Keep the existing eviction order. Store the marker group after seq so
+  // a full journal does not reparse thousands of JSON records per flush.
+  // Upgrade the old two-part index once, inside the same write transaction.
+  const eviction = await tx.execute('PRAGMA index_info(diagnostic_events_eviction)');
+  if (eviction.rows.length === 2) await tx.execute('DROP INDEX diagnostic_events_eviction');
   await tx.executeMultiple(`
-    CREATE INDEX IF NOT EXISTS diagnostic_events_eviction ON diagnostic_events(${evictionPriority},seq);
+    CREATE INDEX IF NOT EXISTS diagnostic_events_eviction ON diagnostic_events(${evictionPriority},seq,${lifecycleGroup});
     CREATE INDEX IF NOT EXISTS diagnostic_events_maintenance_skipped ON diagnostic_events(seq,request_id) WHERE ${maintenanceSkippedMarkers};
     DROP INDEX IF EXISTS diagnostic_events_request_lifecycle;
     DROP INDEX IF EXISTS diagnostic_events_eviction_v2;
@@ -113,7 +117,7 @@ async function pruneDiagnosticEvents(tx: Transaction, cutoff: number, maxEvents:
   // Evict lowest-priority churn first (route.skip, skipped maintenance probes,
   // and their matching request.start markers) in FIFO order, leaving successful
   // maintenance probes and passed user traces at normal priority.
-  await tx.execute({ sql: `
+  const removed = await tx.execute({ sql: `
     DELETE FROM diagnostic_events WHERE seq IN (
       SELECT seq FROM (
         SELECT seq FROM (SELECT seq FROM diagnostic_events WHERE ${evictionPriority}=0 ORDER BY seq LIMIT ?)
@@ -136,7 +140,7 @@ async function pruneDiagnosticEvents(tx: Transaction, cutoff: number, maxEvents:
     )
   `, args: [excess, excess, excess, excess] });
 
-  const remaining = Number((await tx.execute('SELECT count(*) AS count FROM diagnostic_events')).rows[0]?.count ?? 0);
+  const remaining = total - removed.rowsAffected;
   if (remaining <= maxEvents) return;
 
   // Keep recent user request and attempt lifecycle markers even when older
@@ -144,18 +148,25 @@ async function pruneDiagnosticEvents(tx: Transaction, cutoff: number, maxEvents:
   // or split user request and attempt chains.
   const lifecycleReserve = Math.min(4096, Math.max(0, maxEvents - 1), Math.max(2, Math.floor(maxEvents / 10)));
   const attemptReserve = Math.min(lifecycleReserve, Math.max(0, maxEvents - lifecycleReserve - 1));
+  // A marker can be evicted at or below its group's first unreserved seq.
+  // If the partial index has no such row, the NULL cutoff protects all
+  // markers in that group. A zero reserve makes every marker eligible.
   await tx.execute({ sql: `
     DELETE FROM diagnostic_events WHERE seq IN (
-      SELECT seq FROM diagnostic_events WHERE seq NOT IN (
-        SELECT seq FROM diagnostic_events WHERE ${userRequestLifecycleMarkers} ORDER BY seq DESC LIMIT ?
-      )
-      AND seq NOT IN (
-        SELECT seq FROM diagnostic_events WHERE ${userAttemptMarkers} ORDER BY seq DESC LIMIT ?
-      )
+      SELECT seq FROM diagnostic_events INDEXED BY diagnostic_events_eviction
+      WHERE CASE ${lifecycleGroup}
+        WHEN 1 THEN seq <= (
+          SELECT seq FROM diagnostic_events WHERE ${userRequestLifecycleMarkers} ORDER BY seq DESC LIMIT 1 OFFSET ?
+        )
+        WHEN 2 THEN seq <= (
+          SELECT seq FROM diagnostic_events WHERE ${userAttemptMarkers} ORDER BY seq DESC LIMIT 1 OFFSET ?
+        )
+        ELSE 1
+      END
       ORDER BY ${evictionPriority},seq
-      LIMIT max(0,(SELECT count(*) FROM diagnostic_events)-?)
+      LIMIT ?
     )
-  `, args: [lifecycleReserve, attemptReserve, maxEvents] });
+  `, args: [lifecycleReserve, attemptReserve, remaining - maxEvents] });
 }
 
 export class DiagnosticsStore {
@@ -394,11 +405,26 @@ export class DiagnosticsStore {
     this.droppedEvents += count; this.pendingLoss += count;
     if (count && this.db && !this.closed) this.schedule();
   }
+  private startBatch: (() => void) | undefined;
   private schedule() {
     if (!this.draining) {
       this.draining = true;
-      this.queue = serializeDiagnosticWriter(this.writerKey!, () => this.drain());
+      // Coalesce events from one turn of the event loop before taking the
+      // write lock. Register with sibling stores immediately to preserve order.
+      const ready = new Promise<void>(resolve => {
+        const timer = setImmediate(() => this.startBatch?.());
+        this.startBatch = () => {
+          clearImmediate(timer);
+          this.startBatch = undefined;
+          resolve();
+        };
+      });
+      this.queue = serializeDiagnosticWriter(this.writerKey!, async () => {
+        await ready;
+        await this.drain();
+      });
     }
+    if (this.pending.length + this.pendingUsageUpdates.length >= diagnosticBatchSize) this.startBatch?.();
   }
   private rememberFlushedEvents(accepted: DiagnosticEvent[], fresh: DiagnosticEvent[]) {
     const inserted = new Set(fresh);
@@ -559,6 +585,7 @@ export class DiagnosticsStore {
   }
   async flush() {
     if ((this.pendingLoss || this.pendingUsageUpdates.length) && !this.draining && this.db && !this.closed) this.schedule();
+    this.startBatch?.();
     await this.queue; if (this.writerKey) await diagnosticWriters.get(this.writerKey);
   }
   private async rows(sql: string, args: InValue[]): Promise<StoredDiagnosticEvent[]> {

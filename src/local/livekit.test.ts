@@ -206,10 +206,16 @@ it('distinguishes request timeout and shutdown cancellation while the CLI is run
 });
 
 it('preserves request timeout during an inference response without exposing network errors', async () => {
-  const options = await fixture(), fetcher = vi.fn<typeof fetch>(async (_url, init) => new Promise((_resolve, reject) => {
+  const options = await fixture(), deadline = new AbortController();
+  // Expire the original deadline during the fetch even on a slow CLI startup.
+  const timeout = vi.spyOn(AbortSignal, 'timeout').mockReturnValueOnce(deadline.signal);
+  const fetcher = vi.fn<typeof fetch>(async (_url, init) => new Promise((_resolve, reject) => {
     init?.signal?.addEventListener('abort', () => reject(new Error('synthetic-network-secret')), { once: true });
+    deadline.abort();
   }));
-  await expect(source({ ...options, fetcher, timeout: 500 }).complete(request, new AbortController().signal)).rejects.toMatchObject({ code: 'timeout' });
+  const result = source({ ...options, fetcher, timeout: 500 }).complete(request, new AbortController().signal);
+  await expect(result).rejects.toMatchObject({ code: 'timeout', message: expect.not.stringContaining('synthetic-network-secret') });
+  expect(timeout).toHaveBeenNthCalledWith(1, 500);
   expect(fetcher).toHaveBeenCalledOnce();
 });
 

@@ -9,6 +9,13 @@ import { PI_BUNDLES } from "./local/pi-bundles.js";
 it("tracks only the local app, packaged skill, proof adapters, static site, registry, configuration and release workflows", () => {
   const paths = execFileSync("git", ["ls-files"], { encoding: "utf8" }).trim().split("\n");
   const files = new Set([".gitattributes", ".gitignore", "AGENTS.md", "CLAUDE.md", "README.md", "VISION.md", "CHANGELOG.md", "package.json", "pnpm-lock.yaml", "tsconfig.json", "eslint.config.js", "vitest.config.ts", "docs/reference.md", "docs/efficiency.md", "docs/router.md", "docs/antseed-vikey-provisioning.md", "docs/providers/freepi.md", "PRODUCT.md", "DESIGN.md", "registry/adapters.json", "proof/free-api-route.mjs", "proof/nvidia-route.mjs", "proof/opencode-model-pool.mjs", "proof/model-gate.mjs"]);
+  files.add("docs/deepseek-coverage.md");
+  files.add("scripts/deepseek_coverage.py");
+  files.add("scripts/deepseek_user_days.py");
+  files.add("scripts/retain_deepseek_days.py");
+  files.add("scripts/test_deepseek_coverage.py");
+  files.add("scripts/test_deepseek_user_days.py");
+  files.add("scripts/test_retain_deepseek_days.py");
   files.add("docs/providers/adapter-migration.md");
   files.add("docs/providers/standard-openai-compatible.md");
   files.add("registry/models.json");

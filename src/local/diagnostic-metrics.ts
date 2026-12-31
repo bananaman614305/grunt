@@ -32,6 +32,8 @@ export interface DiagnosticMetrics {
 export const diagnosticMetricSchema = `
   CREATE TABLE IF NOT EXISTS diagnostic_metric_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
   CREATE TABLE IF NOT EXISTS diagnostic_metric_hours (hour INTEGER NOT NULL, series TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY(hour,series));
+  -- Keep the rolling cap scan off the wide (hour, series) key.
+  CREATE INDEX IF NOT EXISTS diagnostic_metric_hours_hour ON diagnostic_metric_hours(hour);
   CREATE TABLE IF NOT EXISTS diagnostic_metric_seen (seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE, at INTEGER NOT NULL);
   CREATE INDEX IF NOT EXISTS diagnostic_metric_seen_time ON diagnostic_metric_seen(at);`;
 const getMeta = async (db: Pick<Client, 'execute'> | Transaction, key: string) => (await db.execute({ sql: 'SELECT value FROM diagnostic_metric_meta WHERE key=?', args: [key] })).rows[0]?.value;
@@ -105,7 +107,16 @@ export async function recordDiagnosticMetrics(tx: Transaction, events: Diagnosti
     if (event.type === 'attempt.finish') applyDiagnosticUsage(bucket, event);
   }
   if (overflowEvents) await setMeta(tx, 'overflow_events', Number(await getMeta(tx, 'overflow_events') ?? 0) + overflowEvents);
-  for (const bucket of grouped.values()) await tx.execute({ sql: aggregateUpsert, args: [bucket.hour, JSON.stringify(bucket.dimensions), JSON.stringify(bucket)] });
+  // The writer normally admits at most 64 events. One statement per batch
+  // lets SQLite compile the histogram update once instead of once per series.
+  const buckets = [...grouped.values()];
+  for (let i = 0; i < buckets.length; i += 64) {
+    const batch = buckets.slice(i, i + 64);
+    await tx.execute({
+      sql: 'INSERT INTO diagnostic_metric_hours(hour,series,data) VALUES ' + batch.map(() => '(?,?,?)').join(',') + aggregateConflict,
+      args: batch.flatMap(bucket => [bucket.hour, JSON.stringify(bucket.dimensions), JSON.stringify(bucket)])
+    });
+  }
 }
 
 export async function backfillDiagnosticMetricUsage(
@@ -133,14 +144,25 @@ const updates = [
   "'$.durationMaxMs',max(coalesce(json_extract(data,'$.durationMaxMs'),0),coalesce(json_extract(excluded.data,'$.durationMaxMs'),0))",
   ...Array.from({ length: DIAGNOSTIC_LATENCY_BOUNDS_MS.length + 1 }, (_, i) => "'$.durationHistogram[" + i + "]',coalesce(json_extract(data,'$.durationHistogram[" + i + "]'),0)+coalesce(json_extract(excluded.data,'$.durationHistogram[" + i + "]'),0)"),
 ];
-const aggregateUpsert = 'INSERT INTO diagnostic_metric_hours(hour,series,data) VALUES(?,?,?) ON CONFLICT(hour,series) DO UPDATE SET data=json_set(data,' + updates.join(',') + ')';
+const aggregateConflict = ' ON CONFLICT(hour,series) DO UPDATE SET data=json_set(data,' + updates.join(',') + ')';
 
 /** Prune entire hours, so retained hours are never silently partial. */
 export async function pruneDiagnosticMetrics(tx: Transaction, now: number) {
   await tx.execute({ sql: 'DELETE FROM diagnostic_metric_hours WHERE hour<?', args: [hour(now - retentionMs)] });
-  const overflow = (await tx.execute({ sql: 'SELECT hour FROM diagnostic_metric_hours ORDER BY hour DESC LIMIT 1 OFFSET ?', args: [DIAGNOSTIC_METRIC_MAX_ROWS] })).rows[0];
+  const count = Number((await tx.execute('SELECT count(*) AS n FROM diagnostic_metric_hours')).rows[0]?.n);
+  const overflow = count <= DIAGNOSTIC_METRIC_MAX_ROWS ? undefined
+    : (await tx.execute({ sql: 'SELECT hour FROM diagnostic_metric_hours ORDER BY hour DESC LIMIT 1 OFFSET ?', args: [DIAGNOSTIC_METRIC_MAX_ROWS] })).rows[0];
   if (overflow) await tx.execute({ sql: 'DELETE FROM diagnostic_metric_hours WHERE hour<=?', args: [Number(overflow.hour)] });
-  const stale = (await tx.execute({ sql: 'SELECT max(at) AS at FROM diagnostic_metric_seen WHERE at<? OR seq <= (SELECT coalesce(max(seq),0)-? FROM diagnostic_metric_seen)', args: [now - retentionMs, DIAGNOSTIC_METRIC_MAX_SEEN] })).rows[0]?.at;
+  // The timestamp and sequence cutoffs are independent. With OR, SQLite
+  // walks the time index backwards through nearly every retained event.
+  // Search by time and by rowid separately, even for out-of-order arrivals.
+  const stale = (await tx.execute({ sql: `
+    SELECT max(expired) AS at FROM (
+      SELECT max(at) AS expired FROM diagnostic_metric_seen WHERE at<?
+      UNION ALL
+      SELECT max(at) AS expired FROM diagnostic_metric_seen NOT INDEXED
+        WHERE seq <= (SELECT coalesce(max(seq),0)-? FROM diagnostic_metric_seen)
+    )`, args: [now - retentionMs, DIAGNOSTIC_METRIC_MAX_SEEN] })).rows[0]?.at;
   if (stale !== null && stale !== undefined) {
     const floor = Math.max(Number(await getMeta(tx, 'deduplication_floor') ?? 0), Number(stale) + 1);
     await setMeta(tx, 'deduplication_floor', floor);
