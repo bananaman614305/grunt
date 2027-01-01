@@ -698,12 +698,13 @@ export async function wizard(add?: string, actions: Omit<typeof wizardActions, O
   let loadedRegistry: Registry | undefined;
   const bundledAddIds = supportedAddProviderIds(bundledRuntimeRegistry);
   if (add && !bundledAddIds.includes(add)) {
-    if (!ID_PATTERN.test(add)) throw new Error(`Choose a supported provider: ${bundledAddIds.join(', ')}. Run: usegrunt add <provider>`);
+    const suggest = (ids: readonly string[], registry: Registry) => ids.filter(id => !isRegistryRetired(registry, id)).join(', ');
+    if (!ID_PATTERN.test(add)) throw new Error(`Choose a supported provider: ${suggest(bundledAddIds, bundledRuntimeRegistry)}. Run: usegrunt add <provider>`);
     loadedRegistry = actions.loadRegistry
       ? (await table.wait('Loading provider registry', () => actions.loadRegistry!(), { tty: true, log: false })).registry
       : readEffectiveRegistry(configRoot());
     const effectiveAddIds = supportedAddProviderIds(loadedRegistry);
-    if (!effectiveAddIds.includes(add)) throw new Error(`Choose a supported provider: ${effectiveAddIds.join(', ')}. Run: usegrunt add <provider>`);
+    if (!effectiveAddIds.includes(add)) throw new Error(`Choose a supported provider: ${suggest(effectiveAddIds, loadedRegistry)}. Run: usegrunt add <provider>`);
   }
   let squireStage: string | undefined;
   let pendingBackgroundCount = 0;

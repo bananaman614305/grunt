@@ -2561,20 +2561,20 @@ it('replays pre-output post-200 SSE error_event onto a healthy fallback and bloc
   }
 
   // 2. Post-output error_event on a streaming request: replay is blocked once visible text was emitted to the client.
-  const openference = bundledDeclarativeEntry('openference')!;
-  const openferenceAdapter: DeclarativeAdapter = {
-    ...openference,
+  const orcarouter = bundledDeclarativeEntry('orcarouter')!;
+  const orcarouterAdapter: DeclarativeAdapter = {
+    ...orcarouter,
     model: PROMO_MODEL,
-    declarative: withoutCatalog({ stream: true, baseUrl: openference.declarative.baseUrl })
+    declarative: withoutCatalog({ stream: true, baseUrl: orcarouter.declarative.baseUrl })
   };
-  await approve(openferenceAdapter);
+  await approve(orcarouterAdapter);
   const postOutputFetch = vi.fn<typeof fetch>(async () => sseError([
     { model: PROMO_MODEL, choices: [{ index: 0, delta: { content: 'Visible prefix ' }, finish_reason: null }] },
     { error: { type: 'server_error', code: 'upstream_stream_error', message: 'PRIVATE_MID_STREAM_FAIL' } }
   ]));
-  const postSource = new DeclarativeApi('openference', {
-    directory, adapter: () => openferenceAdapter, fetcher: postOutputFetch, now: () => NOW,
-    loadGrant: async () => ({ base_url: openferenceAdapter.declarative.baseUrl, token: 'synthetic-sse-err-token' })
+  const postSource = new DeclarativeApi('orcarouter', {
+    directory, adapter: () => orcarouterAdapter, fetcher: postOutputFetch, now: () => NOW,
+    loadGrant: async () => ({ base_url: orcarouterAdapter.declarative.baseUrl, token: 'synthetic-sse-err-token' })
   });
   const postBackup = { id: 'backup', available: async () => true, complete: vi.fn(async () => ({ text: 'must not replay' })) };
   const postPool = new Sources([postSource, postBackup]);
@@ -3525,8 +3525,8 @@ it('enforces availabilityOnly account checks, account maxBytes, catalog metadata
 });
 
 it('validates freeOfferGate budgets, freshness, mid-flight deadline expiry, and setup gate refusal', async () => {
-  expect(bundledRegistry.adapters.find(adapter => adapter.id === 'openference')).toBeDefined();
-  expect(bundledRegistry.retired).toContain('fikra');
+  expect(bundledRegistry.adapters.find(adapter => adapter.id === 'openference')).toBeUndefined();
+  expect(bundledRegistry.retired).toEqual(expect.arrayContaining(['fikra', 'openference']));
   expect(localOptInAdapters.some(adapter => adapter.id === 'openference' || adapter.id === 'fikra')).toBe(false);
 
   const gateUrl = 'https://promo.example/free-offer/status.json';

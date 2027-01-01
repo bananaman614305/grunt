@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { dispatchGate, effectiveModelScore, evaluateModel, forgetServedContexts, noteServedContext } from '../model-gate.js';
 import { bundledModels, bundledRegistry, type Adapter } from '../registry.js';
+import { historicalRegistry } from './fixtures/declarative-transport.js';
 import { catalogModelOrder, preferredLiveModel } from './model-catalog.js';
 
 const automatic = <T>(run: () => T) => dispatchGate.run({ automatic: true }, run);
@@ -23,7 +24,7 @@ describe('historical registry repins', () => {
     ['runcrate', 'deepseek-ai/DeepSeek-V4.1-Flash'],
     ['freepi', 'deepseek-v4.1-flash']
   ])('%s resolves the catalog ID %s', (route, id) => {
-    expect(automatic(() => best(route, [id]))).toBe(id);
+    expect(automatic(() => preferredLiveModel(route, undefined, [id], historicalRegistry()))).toBe(id);
   });
 
   it('keeps the scored OpenCode model with both catalogs around 2ee3398', () => {
@@ -111,7 +112,7 @@ it('ranks live offers descending by unified numeric score and respects single-mo
   const highest = 'z-ai/glm-5.4:free';
   expect(automatic(() => best('orcarouter', ['tencent/hy4-preview-free', allowed, highest]))).toBe(highest);
   expect(automatic(() => best('darus', ['gtw/deepseek-v4-pro-0813-FREE', allowed, highest]))).toBe(highest);
-  expect(automatic(() => best('openference', [highest, allowed]))).toBe(highest);
+  expect(automatic(() => best('millionseek', [highest, allowed]))).toBe(highest);
   noteServedContext('exaone', 'k-exaone', 262144);
   expect(automatic(() => best('exaone', ['k-exaone', allowed]))).toBe(allowed);
   expect(automatic(() => best('exaone', ['k-exaone']))).toBe('k-exaone');

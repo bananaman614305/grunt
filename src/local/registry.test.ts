@@ -4,7 +4,7 @@ import * as fs from 'node:fs';
 import { chmod, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, sep } from 'node:path';
-import { bundledRegistry, bundledRuntimeRegistry, publishedRegistry, resolveRegistryMigrations } from '../registry.js';
+import { bundledRegistry, bundledRuntimeRegistry, publishedRegistry, resolveRegistryMigrations, scoutRetired } from '../registry.js';
 import { publishedCatalogRegistry, publishedV5Registry } from '../registry-publish.js';
 import { DeclarativeApp } from './declarative-app.js';
 import { FREEBUFF_CLIENT_VERSION } from './freebuff-client.js';
@@ -64,7 +64,12 @@ it('accepts the published v9 legacy feed using bundled trusted route definitions
   const sync = new RegistrySync({ directory: path, fetcher, notify });
   await sync.sync();
   expect(fetcher).toHaveBeenCalledTimes(3);
-  expect(sync.current.published).toBe(payload.published);
+  const expiredCount = (fixture.adapters as { status?: 'active' | 'inactive' | 'expiring'; expires?: string }[])
+    .filter(adapter => scoutRetired(adapter)).length;
+  const expectedPublished = new Date(Date.parse(payload.published) + expiredCount).toISOString();
+  expect(sync.current.published).toBe(expectedPublished);
+  expect(sync.current.retired).toContain('openference');
+  expect(sync.current.adapters.find(adapter => adapter.id === 'openference')).toBeUndefined();
   for (const id of ['zro', 'runcrate']) {
     const trusted = bundledRuntimeRegistry.adapters.find(adapter => adapter.id === id)!;
     expect(sync.current.adapters.find(adapter => adapter.id === id)).toMatchObject({
@@ -73,7 +78,7 @@ it('accepts the published v9 legacy feed using bundled trusted route definitions
     });
   }
   expect(notify).not.toHaveBeenCalled();
-  expect(JSON.parse(await readFile(join(path, 'registry.json'), 'utf8')).registry.published).toBe(payload.published);
+  expect(JSON.parse(await readFile(join(path, 'registry.json'), 'utf8')).registry.published).toBe(expectedPublished);
 });
 
 it('picks up a newer canonical publication on the next sync after a stale response', async () => {

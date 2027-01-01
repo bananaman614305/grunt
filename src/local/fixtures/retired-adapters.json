@@ -263,5 +263,17 @@
     "install": "builtin:gemini",
     "signup": "https://aistudio.google.com/apikey",
     "model": "gemini-3.5-flash-lite"
+  },
+  {
+    "id": "openference",
+    "kind": "model",
+    "tier": "experimental",
+    "modalities": [
+      "text"
+    ],
+    "install": "builtin:openference",
+    "signup": "https://openference.com/register",
+    "model": "DeepSeek-V4.1-Flash-1017-Free",
+    "expires": "2026-12-31"
   }
 ]
