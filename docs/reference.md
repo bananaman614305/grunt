@@ -883,9 +883,9 @@ and [privacy policy](https://www.aperture-ai.run/privacy.html).
 
 Fikra and Openference qualified for automatic onboarding through Squire.
 They passed real Grunt text replies, native function calls and cold-context tests
-with 201,098 and 201,139 input tokens respectively. Each promotion is limited to
-its verified window. Fikra is retired after its window ended. Use
-`npx usegrunt add openference` to resume Openference setup during its offer.
+with 201,098 and 201,139 input tokens respectively. Each promotion was limited to
+its verified window. Both Fikra and Openference are retired after their offers
+ended.
 
 Squire reuses service-scoped credentials named **Grunt Free**, including its
 normal provider-domain host defaults. Grunt only sends requests to the fixed

@@ -526,9 +526,9 @@ it('connects Kilo and restarts the daemon before reporting success', async () =>
   expect(actions.setupFallbacks).not.toHaveBeenCalled();
   expect(actions.chooseHarness).not.toHaveBeenCalled();
 });
-it.each(['reflection-beam', 'pollinations'])('refuses setup for retired %s', async id => {
+it.each(['openference', 'reflection-beam', 'pollinations'])('refuses setup for retired %s', async id => {
   const actions = stubActions([]);
-  await expect(wizard(id, actions)).rejects.toThrow('retired');
+  await expect(wizard(id, actions)).rejects.toThrow(`${id}: free offer is retired`);
   expect(actions.setup).not.toHaveBeenCalled();
 });
 it.each(['antseed-vikey', 'cloudflare'])('adds the local %s source without an unrelated browser sign-in', async id => {
@@ -725,7 +725,12 @@ it.each(['refused', 'quota'] as const)('does not retry a settled %s provider whi
 
 it.each(['https://example.test/v1', 'groq', 'cerebras', 'unknown', 'freebuff'])('rejects an unsupported provider before setup (%s)', async input => {
   const actions = stubActions([]);
-  await expect(wizard(input, actions)).rejects.toThrow('Choose a supported provider');
+  const error = await wizard(input, actions).catch(err => err as Error);
+  expect(error).toBeInstanceOf(Error);
+  expect(error.message).toContain('Choose a supported provider:');
+  for (const retired of ['openference', 'goedel', 'fikra', 'pollinations', 'reflection-beam', 'kenari', 'gemini', 'nous']) {
+    expect(error.message).not.toContain(retired);
+  }
   expect(actions.preflight).not.toHaveBeenCalled();
   expect(actions.setup).not.toHaveBeenCalled();
 });
