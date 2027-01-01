@@ -678,9 +678,9 @@ describe('two-speed eviction and retired catalog re-entry', () => {
     expect(registry.openAiMigrations?.runcrate?.zeroPriceCheck).toBe('none');
 
     // Public /v1/models lists paid list pricing for Runcrate, which uses account-level billingChecks (zeroPriceCheck: "none").
-    // Runcrate's DeepSeek offer stays covered by its account entitlement, while models_catalog (openference) and
+    // Runcrate's DeepSeek offer stays covered by its account entitlement, while models_catalog (darus) and
     // zeroPriceCheck: "none" routes without billingChecks (exaone) retire on paid-only catalogs.
-    const [openferenceModel] = healthyAdapterCatalog(registry.adapters.find(a => a.id === 'openference')!).models;
+    const [darusModel] = healthyAdapterCatalog(registry.adapters.find(a => a.id === 'darus')!).models;
     const [exaoneModel] = healthyAdapterCatalog(registry.adapters.find(a => a.id === 'exaone')!).models;
     const paidCatalogSweep = await scan(
       registry,
@@ -691,8 +691,8 @@ describe('two-speed eviction and retired catalog re-entry', () => {
         if (target.id === 'runcrate') {
           return { status: 'ok', http: 200, models: [runcrateModel], free: [], paid: [runcrateModel] };
         }
-        if (target.id === 'openference') {
-          return { status: 'ok', http: 200, models: [openferenceModel], free: [], paid: [openferenceModel] };
+        if (target.id === 'darus') {
+          return { status: 'ok', http: 200, models: [darusModel], free: [], paid: [darusModel] };
         }
         if (target.id === 'exaone') {
           return { status: 'ok', http: 200, models: [exaoneModel], free: [], paid: [exaoneModel] };
@@ -701,7 +701,7 @@ describe('two-speed eviction and retired catalog re-entry', () => {
       }
     );
 
-    expect(paidCatalogSweep.retirements.map((r: { route: string }) => r.route).sort()).toEqual(['exaone', 'openference']);
+    expect(paidCatalogSweep.retirements.map((r: { route: string }) => r.route).sort()).toEqual(['darus', 'exaone']);
     expect(registry.adapters.some(a => a.id === 'runcrate')).toBe(true);
     expect(registry.retired).not.toContain('runcrate');
 

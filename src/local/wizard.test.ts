@@ -904,7 +904,7 @@ it('shows the compact rail provider list when anonymous Kilo succeeds alongside 
   const { HARNESSES } = await import('./harnesses.js');
   const { recordProviderRefusal } = await import('./provider-refusal.js');
 
-  await recordProviderRefusal(consentDir, 'openference', new Error('account suspended'));
+  await recordProviderRefusal(consentDir, 'millionseek', new Error('account suspended'));
   const allSupported = defaultIds();
   const optedOut = 'freepi';
   const logged: string[] = [];
@@ -934,7 +934,7 @@ it('shows the compact rail provider list when anonymous Kilo succeeds alongside 
   });
 
   const tableLines = written.join('').split('\n').filter(Boolean);
-  expect(tableLines).toContain('│  openference      off (account refused)');
+  expect(tableLines).toContain('│  millionseek      off (account refused)');
   expect(tableLines).toContain('│  freepi           off (data sharing disabled)');
   expect(tableLines).toContain('│  kilo             ✓ ready');
   expect(tableLines.some(line => /^name\s+status$/.test(line.trim()))).toBe(false);

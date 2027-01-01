@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "published": "2026-12-28T05:20:00Z",
+  "published": "2027-01-01T05:22:00Z",
   "adapters": [
     {
       "id": "opencode",
@@ -115,16 +115,6 @@
       ],
       "install": "builtin:numes",
       "signup": "https://numes.ai/dashboard"
-    },
-    {
-      "id": "openference",
-      "kind": "model",
-      "modalities": [
-        "text"
-      ],
-      "install": "builtin:openference",
-      "signup": "https://openference.com/register",
-      "expires": "2026-12-31"
     },
     {
       "id": "darus",
@@ -930,6 +920,7 @@
     "inferall",
     "anyapi",
     "opper",
-    "cheapllm"
+    "cheapllm",
+    "openference"
   ]
 }

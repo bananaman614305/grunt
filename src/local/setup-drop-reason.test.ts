@@ -8,7 +8,7 @@ import { readProviderRefusal } from './provider-refusal.js';
 
 it.each([
   { provider: 'beatapi', url: 'https://beatapi.io/dashboard/apikeys', notice: 'Free credit abuse across multiple accounts' },
-  { provider: 'openference', url: 'https://openference.com/login?error=account_suspended', notice: '' },
+  { provider: 'darus', url: 'https://gtw.ai.id/masuk?error=account_suspended', notice: '' },
 ])('records the native $provider account refusal and skips an ordinary retry', async ({ provider, url, notice }) => {
   const directory = await mkdtemp(join(tmpdir(), 'grunt-native-drop-test-'));
   const close = vi.fn(async () => {});

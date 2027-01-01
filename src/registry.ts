@@ -493,7 +493,11 @@ const BUILTIN_ADAPTERS: Readonly<Record<string, BuiltinAdapterDescriptor>> = {
     pinnedModel: 'deepseek-v4-1-flash-economy-free',
     retiredDefaults: { signup: 'https://fikraapi.co.ke/account/signup', expires: '2026-11-24' }
   },
-  openference: { migration: 'declarative', pinnedModel: 'DeepSeek-V4.1-Flash-1017-Free' },
+  openference: {
+    migration: 'declarative',
+    pinnedModel: 'DeepSeek-V4.1-Flash-1017-Free',
+    retiredDefaults: { signup: 'https://openference.com/register', expires: '2026-12-31' }
+  },
   darus: { migration: 'declarative', pinnedModel: 'darus/deepseek-v4.1-flash-1017-FREE' },
   'aperture-ai': { migration: 'declarative', pinnedModel: 'baidu/ernie-5.5-flash-preview:free' },
   'reflection-beam': { migration: 'openAi', pinnedModel: 'reflection/beam-free' },

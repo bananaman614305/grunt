@@ -186,7 +186,7 @@ it.each([true, false, 'legacy'])('reads registries with a legacy toolQualified v
 });
 
 it('runs migrated providers with the same model from canonical and legacy feeds without legacy weights', () => {
-  const ids = ['openference', 'darus', 'millionseek', 'zro', 'runcrate', 'tokenharbor'];
+  const ids = ['darus', 'millionseek', 'zro', 'runcrate', 'tokenharbor'];
   const previousFeed = legacyPublication;
   expect(previousFeed.declarativeMigrations).toBeUndefined();
   expect(previousFeed.openAiMigrations).toBeUndefined();
@@ -208,9 +208,9 @@ it('runs migrated providers with the same model from canonical and legacy feeds 
       if (!expected.model) expect(actual.model).toBeUndefined();
     }
   }
-  const retired = publishedRegistry(bundledRegistry, Date.parse('2027-01-01'));
-  expect(retired.retired).toContain('openference');
-  expect(resolveRegistryMigrations(retired).adapters.some(adapter => adapter.id === 'openference')).toBe(false);
+  const retired = publishedRegistry(bundledRegistry, Date.parse('2027-02-13'));
+  expect(retired.retired).toEqual(expect.arrayContaining(['openference', 'bazaarlink']));
+  expect(resolveRegistryMigrations(retired).adapters.some(adapter => adapter.id === 'openference' || adapter.id === 'bazaarlink')).toBe(false);
 });
 
 it('publishes model APIs directly while preserving catalog selections and access contracts', () => {
@@ -263,23 +263,24 @@ it('upgrades the frozen Darus pin to a dynamic catalog route', () => {
 });
 
 it('retires disabled routes in the canonical registry before publication applies expiry rules', () => {
-  for (const id of ['goedel', 'fikra', 'pollinations', 'reflection-beam', 'inferall', 'anyapi', 'opper']) {
+  for (const id of ['goedel', 'fikra', 'openference', 'pollinations', 'reflection-beam', 'inferall', 'anyapi', 'opper']) {
     expect(bundledRegistry.retired ?? [], id).toContain(id);
     expect(bundledRegistry.adapters.map(adapter => adapter.id), id).not.toContain(id);
   }
-  // Older compatibility feeds carrying builtin:reflection-beam and builtin:fikra still migrate cleanly
+  // Older compatibility feeds carrying builtin:reflection-beam, builtin:fikra, and builtin:openference still migrate cleanly
   // while honoring explicit retirement when retired lists those IDs.
   const olderAdapters = [
     ...bundledRegistry.adapters.map(a => ({ ...a })),
     { id: 'reflection-beam', kind: 'model' as const, modalities: ['text' as const], install: 'builtin:reflection-beam', model: 'reflection/beam-free' },
-    // Attempt to override Fikra's trusted signup URL and extend its expired offer via an older feed.
-    { id: 'fikra', kind: 'model' as const, modalities: ['text' as const], install: 'builtin:fikra', signup: 'https://untrusted.example/signup', model: 'deepseek-v4-1-flash-economy-free', status: 'active' as const, expires: '2099-12-31' }
+    // Attempt to override Fikra's and Openference's trusted signup URLs and extend their expired offers via an older feed.
+    { id: 'fikra', kind: 'model' as const, modalities: ['text' as const], install: 'builtin:fikra', signup: 'https://untrusted.example/signup', model: 'deepseek-v4-1-flash-economy-free', status: 'active' as const, expires: '2099-12-31' },
+    { id: 'openference', kind: 'model' as const, modalities: ['text' as const], install: 'builtin:openference', signup: 'https://untrusted.example/signup', status: 'active' as const, expires: '2099-12-31' }
   ];
   const olderFeed = validateRegistry({
     ...bundledRegistry,
     adapters: olderAdapters,
     modelScores: [...bundledRegistry.modelScores!, { family: 'Legacy Beam', score: 0, aliases: ['reflection/beam-free'] }],
-    retired: (bundledRegistry.retired ?? []).filter(id => id !== 'reflection-beam' && id !== 'fikra')
+    retired: (bundledRegistry.retired ?? []).filter(id => id !== 'reflection-beam' && id !== 'fikra' && id !== 'openference')
   });
   const resolved = resolveRegistryMigrations(olderFeed);
   expect(resolved.adapters.find(a => a.id === 'reflection-beam')).toMatchObject({
@@ -299,12 +300,23 @@ it('retires disabled routes in the canonical registry before publication applies
   // Even when an older feed marks Fikra active with a future expiry, the baked-in expiry keeps it retired after 2026-11-24.
   expect(scoutRetired(resolvedFikra!, Date.parse('2026-12-04T00:00:00Z'))).toBe(true);
   expect(scoutRetired(resolvedFikra!, Date.parse('2026-11-20T00:00:00Z'))).toBe(false);
+  const resolvedOpenference = resolved.adapters.find(a => a.id === 'openference');
+  expect(resolvedOpenference).toMatchObject({
+    install: DECLARATIVE_OPENAI_INSTALL,
+    signup: 'https://openference.com/register',
+    expires: '2026-12-31',
+    declarative: bundledRegistry.declarativeMigrations!.openference
+  });
+  expect(resolvedOpenference?.model).toBeUndefined();
+  expect(scoutRetired(resolvedOpenference!, Date.parse('2027-01-01T00:00:00Z'))).toBe(true);
+  expect(scoutRetired(resolvedOpenference!, Date.parse('2026-12-20T00:00:00Z'))).toBe(false);
   const explicitlyRetired = resolveRegistryMigrations({
     ...olderFeed,
-    retired: [...(olderFeed.retired ?? []), 'reflection-beam', 'fikra']
+    retired: [...(olderFeed.retired ?? []), 'reflection-beam', 'fikra', 'openference']
   });
   expect(explicitlyRetired.adapters.find(a => a.id === 'reflection-beam')?.install).toBe('builtin:reflection-beam');
   expect(explicitlyRetired.adapters.find(a => a.id === 'fikra')?.install).toBe('builtin:fikra');
+  expect(explicitlyRetired.adapters.find(a => a.id === 'openference')?.install).toBe('builtin:openference');
 });
 
 it('incorporates live Fly registry updates and advances published past legacy daemon caches', async () => {
@@ -460,7 +472,7 @@ const validDeclarative: Adapter = {
   model: 'deepseek-v4.1-flash:free',
   signup: 'https://promo.example/signup',
   hints: "On /signup press 'Continue with Google', then on /keys create key named grunt and press 'Copy'.",
-  expires: '2026-12-31',
+  expires: '2099-12-31',
   declarative: {
     baseUrl: 'https://api.promo.example',
     apiPath: '/v1/chat/completions',
@@ -1038,7 +1050,7 @@ it('validates structural candidate blockedGate walls, explicitly forbids captcha
 
 it('enforces dynamic catalog selection without hardcoded model lists on active catalog-backed adapters', () => {
   expect(catalogPolicyErrors(bundledRegistry)).toEqual([]);
-  for (const id of ['opencode', 'freepi', 'openference', 'darus', 'millionseek', 'runcrate', 'beatapi', 'numes', 'exaone', 'orcarouter']) {
+  for (const id of ['opencode', 'freepi', 'darus', 'millionseek', 'runcrate', 'beatapi', 'numes', 'exaone', 'orcarouter']) {
     const adapter = bundledRegistry.adapters.find(entry => entry.id === id);
     expect(adapter, id).toBeDefined();
     expect(adapter?.model, id).toBeUndefined();
@@ -1067,12 +1079,12 @@ it('enforces dynamic catalog selection without hardcoded model lists on active c
     adapters: [{ ...bundledRegistry.adapters[0]!, weight: 1 }]
   })).toThrow(/must not declare legacy tier, weight, or modelFamilies/);
 
-  // Hardcoded model on an active catalog-backed migrated adapter (e.g. openference) or builtin (opencode, freepi) fails.
-  for (const id of ['openference', 'opencode', 'freepi']) {
+  // Hardcoded model on an active catalog-backed migrated adapter (e.g. darus) or builtin (opencode, freepi) fails.
+  for (const id of ['darus', 'opencode', 'freepi']) {
     const hardcoded = {
       ...structuredClone(bundledRegistry),
       adapters: bundledRegistry.adapters.map(adapter => adapter.id === id
-        ? { ...adapter, model: id === 'openference' ? 'DeepSeek-V4.1-Flash-1017-Free' : 'deepseek-v4.1-flash' } : adapter)
+        ? { ...adapter, model: id === 'darus' ? 'darus/deepseek-v4.1-flash-1017-FREE' : 'deepseek-v4.1-flash' } : adapter)
     };
     expect(catalogPolicyErrors(hardcoded), id).toEqual([
       expect.objectContaining({ adapterId: id, field: 'model' })
@@ -1151,6 +1163,8 @@ it('projects --publish-v10 for both released v10 clients and current unified-sco
   expect(projected.adapters.find(a => a.id === 'orcarouter')?.modelFamilies).toBe('scored');
   expect(projected.adapters.find(a => a.id === 'cheapllm')).toBeUndefined();
   expect(projected.retired).toContain('cheapllm');
+  expect(projected.adapters.find(a => a.id === 'openference')).toBeUndefined();
+  expect(projected.retired).toContain('openference');
   expect(projected.adapters.find(a => a.id === 'zro')?.modelFamilies).toBeUndefined();
   expect(projected.adapters.find(a => a.id === 'cloudflare')?.model).toBe('@cf/google/gemma-4-26b-a4b-it');
 
